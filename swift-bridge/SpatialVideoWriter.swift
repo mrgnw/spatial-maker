@@ -20,7 +20,7 @@ final class SpatialVideoWriter {
 
 	init(
 		outputURL: URL, audioSourceURL: URL?, width: Int, height: Int, fps: Double,
-		pixelFormat: InputPixelFormat, projection: Projection, spatial: SpatialMetadata
+		pixelFormat: InputPixelFormat, projection: Projection, color: ColorTags, spatial: SpatialMetadata
 	) throws {
 		precondition(width > 0 && height > 0 && fps > 0)
 		precondition(pixelFormat == .rgb8 || (width % 2 == 0 && height % 2 == 0))
@@ -35,22 +35,19 @@ final class SpatialVideoWriter {
 		if pixelFormat == .p010 {
 			compression[kVTCompressionPropertyKey_ProfileLevel] = kVTProfileLevel_HEVC_Main10_AutoLevel
 		}
+		compression.merge(try color.compressionProperties()) { $1 }
+
 		videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
 			AVVideoCodecKey: AVVideoCodecType.hevc,
 			AVVideoWidthKey: width,
 			AVVideoHeightKey: height,
-			AVVideoColorPropertiesKey: [
-				AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
-				AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
-				AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
-			],
 			AVVideoCompressionPropertiesKey: compression,
 		])
 		videoInput.expectsMediaDataInRealTime = false
 		adaptor = AVAssetWriterInputTaggedPixelBufferGroupAdaptor(
 			assetWriterInput: videoInput,
 			sourcePixelBufferAttributes: [
-				kCVPixelBufferPixelFormatTypeKey as String: pixelFormat.coreVideoType,
+				kCVPixelBufferPixelFormatTypeKey as String: pixelFormat.coreVideoType(fullRange: color.fullRange),
 				kCVPixelBufferWidthKey as String: width,
 				kCVPixelBufferHeightKey as String: height,
 			]
@@ -154,12 +151,34 @@ enum InputPixelFormat: Int32 {
 	case nv12 = 1
 	case p010 = 2
 
-	var coreVideoType: OSType {
+	func coreVideoType(fullRange: Bool) -> OSType {
 		switch self {
 		case .rgb8: kCVPixelFormatType_32BGRA
-		case .nv12: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-		case .p010: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+		case .nv12: fullRange ? kCVPixelFormatType_420YpCbCr8BiPlanarFullRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+		case .p010: fullRange ? kCVPixelFormatType_420YpCbCr10BiPlanarFullRange : kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
 		}
+	}
+}
+
+let unspecifiedColorCode: Int32 = 2
+
+struct ColorTags {
+	let primaries: Int32
+	let transfer: Int32
+	let matrix: Int32
+	let fullRange: Bool
+
+	func compressionProperties() throws -> [CFString: Any] {
+		var properties: [CFString: Any] = [:]
+		for (key, code, name) in [
+			(kVTCompressionPropertyKey_ColorPrimaries, primaries, CVColorPrimariesGetStringForIntegerCodePoint(primaries)),
+			(kVTCompressionPropertyKey_TransferFunction, transfer, CVTransferFunctionGetStringForIntegerCodePoint(transfer)),
+			(kVTCompressionPropertyKey_YCbCrMatrix, matrix, CVYCbCrMatrixGetStringForIntegerCodePoint(matrix)),
+		] where code != unspecifiedColorCode {
+			guard let name else { throw WriterError.setup("unknown \(key) code \(code)") }
+			properties[key] = name.takeUnretainedValue()
+		}
+		return properties
 	}
 }
 
@@ -300,6 +319,10 @@ public func spatialWriterCreate(
 	_ fps: Double,
 	_ pixelFormatCode: Int32,
 	_ projectionCode: Int32,
+	_ colorPrimaries: Int32,
+	_ colorTransfer: Int32,
+	_ colorMatrix: Int32,
+	_ colorFullRange: Bool,
 	_ baselineMicrometers: UInt32,
 	_ horizontalFOVMillidegrees: UInt32,
 	_ disparityAdjustment: Int32
@@ -327,7 +350,11 @@ public func spatialWriterCreate(
 		let writer = try SpatialVideoWriter(
 			outputURL: outputURL, audioSourceURL: audioURL,
 			width: Int(width), height: Int(height), fps: fps,
-			pixelFormat: pixelFormat, projection: projection, spatial: spatial
+			pixelFormat: pixelFormat, projection: projection,
+			color: ColorTags(
+				primaries: colorPrimaries, transfer: colorTransfer, matrix: colorMatrix, fullRange: colorFullRange
+			),
+			spatial: spatial
 		)
 		return Unmanaged.passRetained(writer).toOpaque()
 	} catch {

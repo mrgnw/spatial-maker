@@ -2,7 +2,7 @@
 
 use serde_json::Value;
 use spatial_maker::spatial_video::{
-    PixelFormat, Projection, SpatialMetadata, SpatialVideoWriter, VideoFormat,
+    ColorTags, PixelFormat, Projection, SpatialMetadata, SpatialVideoWriter, VideoFormat,
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -51,6 +51,7 @@ fn format(pixel_format: PixelFormat) -> VideoFormat {
         fps: 30.0,
         pixel_format,
         projection: Projection::Rectilinear,
+        color: ColorTags::BT709,
     }
 }
 
@@ -278,5 +279,231 @@ fn unusable_field_of_view_is_rejected() {
         };
         let path = output_path(&dir, "bad-fov.mov");
         assert!(SpatialVideoWriter::new(&path, None, &format, &with_fov(fov)).is_err());
+    }
+}
+
+fn color_stream(primaries: &str, transfer: &str, matrix: &str, range: &str) -> Value {
+    serde_json::json!({
+        "color_primaries": primaries,
+        "color_transfer": transfer,
+        "color_space": matrix,
+        "color_range": range,
+    })
+}
+
+fn assert_same_color(actual: &Value, expected: &Value) {
+    for key in [
+        "color_primaries",
+        "color_transfer",
+        "color_space",
+        "color_range",
+    ] {
+        let expected = expected[key].as_str().unwrap_or("unknown");
+        assert_eq!(actual[key].as_str().unwrap_or("unknown"), expected, "{key}");
+    }
+}
+
+#[test]
+fn hdr_side_by_side_source_keeps_color_depth_and_eyes() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = output_path(&dir, "source-pq-sbs.mp4");
+    let graph = format!(
+        "testsrc2=s={WIDTH}x{HEIGHT}:r=30:d=0.2,format=yuv420p10le,split[l][r];[r]hue=h=90[r2];\
+         [l][r2]hstack,setparams=range=tv:color_primaries=bt2020:color_trc=smpte2084:colorspace=bt2020nc"
+    );
+    run(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            &graph,
+            "-c:v",
+            "libx264",
+            "-qp",
+            "4",
+            "-pix_fmt",
+            "yuv420p10le",
+            source.to_str().unwrap(),
+        ],
+    );
+    let source_stream = probe(&source);
+    assert_eq!(source_stream["color_transfer"], "smpte2084");
+    let eyes = [0, WIDTH].map(|x| {
+        let crop = format!("crop={WIDTH}:{HEIGHT}:{x}:0");
+        run(
+            "ffmpeg",
+            &[
+                "-v",
+                "error",
+                "-i",
+                source.to_str().unwrap(),
+                "-vf",
+                &crop,
+                "-f",
+                "rawvideo",
+                "-pix_fmt",
+                "p010le",
+                "-",
+            ],
+        )
+    });
+
+    let path = output_path(&dir, "pq.mov");
+    let format = VideoFormat {
+        projection: Projection::HalfEquirectangular,
+        color: ColorTags::from_ffprobe_stream(&source_stream).unwrap(),
+        ..format(PixelFormat::P010)
+    };
+    let mut writer = SpatialVideoWriter::new(&path, None, &format, &with_fov(Some(180.0))).unwrap();
+    let frame_bytes = PixelFormat::P010.frame_bytes(WIDTH, HEIGHT);
+    for (left, right) in eyes[0]
+        .chunks_exact(frame_bytes)
+        .zip(eyes[1].chunks_exact(frame_bytes))
+    {
+        writer.append_raw(left, right).unwrap();
+    }
+    writer.finish().unwrap();
+
+    let stream = probe(&path);
+    assert_two_views(&stream);
+    assert_eq!(stream["pix_fmt"], "yuv420p10le");
+    assert_same_color(&stream, &source_stream);
+    let codes = |bytes: &[u8]| to_codes(bytes, PixelFormat::P010);
+    for (view, own, other) in [("left", 0, 1), ("right", 1, 0)] {
+        let decoded = codes(&decode_view(&path, view, "p010le"));
+        let own_error = mean_error(&decoded, &codes(&eyes[own][..frame_bytes]));
+        let other_error = mean_error(&decoded, &codes(&eyes[other][..frame_bytes]));
+        println!("pq {view} error: own half {own_error:.2}, other half {other_error:.2}");
+        assert!(
+            own_error * 2.0 < other_error,
+            "{view}: {own_error} {other_error}"
+        );
+    }
+}
+
+#[test]
+fn color_tags_come_from_the_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    for (index, (pixel_format, color)) in [
+        (
+            PixelFormat::P010,
+            color_stream("bt2020", "arib-std-b67", "bt2020nc", "tv"),
+        ),
+        (
+            PixelFormat::P010,
+            color_stream("smpte432", "bt709", "bt709", "pc"),
+        ),
+        (
+            PixelFormat::P010,
+            color_stream("unknown", "unknown", "unknown", "tv"),
+        ),
+        (
+            PixelFormat::Nv12,
+            color_stream("smpte170m", "bt709", "smpte170m", "tv"),
+        ),
+        (
+            PixelFormat::Nv12,
+            color_stream("bt709", "bt709", "bt709", "pc"),
+        ),
+        (
+            PixelFormat::Nv12,
+            color_stream("unknown", "unknown", "smpte170m", "tv"),
+        ),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let path = output_path(&dir, &format!("color-{index}.mov"));
+        let format = VideoFormat {
+            color: ColorTags::from_ffprobe_stream(color).unwrap(),
+            ..format(*pixel_format)
+        };
+        let eyes = write_yuv(&path, &format);
+        assert_same_color(&probe(&path), color);
+        let pix_fmt = if *pixel_format == PixelFormat::P010 {
+            "p010le"
+        } else {
+            "nv12"
+        };
+        assert_eyes_match(&path, &eyes, *pixel_format, pix_fmt);
+    }
+}
+
+#[test]
+fn missing_color_tags_are_unspecified_video_range() {
+    assert_eq!(
+        ColorTags::from_ffprobe_stream(&serde_json::json!({})).unwrap(),
+        ColorTags::from_ffprobe_stream(&color_stream("unknown", "unknown", "unknown", "tv"))
+            .unwrap()
+    );
+}
+
+#[test]
+fn color_that_cannot_be_stored_is_rejected() {
+    for color in [
+        color_stream("film", "bt709", "bt709", "tv"),
+        color_stream("bt709", "bt470m", "bt709", "tv"),
+        color_stream("bt2020", "smpte2084", "bt2020c", "tv"),
+        color_stream("bt2020", "smpte2084", "ictcp", "tv"),
+    ] {
+        assert!(ColorTags::from_ffprobe_stream(&color).is_err(), "{color}");
+    }
+}
+
+#[test]
+fn rgb_input_writes_bt709_and_refuses_other_matrices() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = output_path(&dir, "rgb.mov");
+    let rgb = format(PixelFormat::Rgb8);
+    let eye = |color| {
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            WIDTH,
+            HEIGHT,
+            image::Rgb(color),
+        ))
+    };
+    let mut writer =
+        SpatialVideoWriter::new(&path, None, &rgb, &SpatialMetadata::default()).unwrap();
+    for _ in 0..FRAMES {
+        writer
+            .append(&eye([200, 30, 40]), &eye([40, 200, 30]))
+            .unwrap();
+    }
+    writer.finish().unwrap();
+    let stream = probe(&path);
+    assert_two_views(&stream);
+    assert_eq!(stream["pix_fmt"], "yuv420p");
+    assert_same_color(&stream, &color_stream("bt709", "bt709", "bt709", "tv"));
+    assert_eq!(
+        side_data(&stream, "Spherical Mapping")["projection"],
+        "rectilinear"
+    );
+    assert_eq!(
+        side_data(&stream, "Stereo 3D")["horizontal_field_of_view"],
+        "65000/1000"
+    );
+    for (view, luma) in [("left", 73), ("right", 148)] {
+        let decoded = decode_view(&path, view, "nv12")[0];
+        assert!(
+            decoded.abs_diff(luma) <= 1,
+            "{view} luma {decoded}, expected {luma}"
+        );
+    }
+
+    for color in [
+        color_stream("bt2020", "smpte2084", "bt2020nc", "tv"),
+        color_stream("bt709", "bt709", "bt709", "pc"),
+    ] {
+        let format = VideoFormat {
+            color: ColorTags::from_ffprobe_stream(&color).unwrap(),
+            ..rgb
+        };
+        assert!(
+            SpatialVideoWriter::new(&path, None, &format, &SpatialMetadata::default()).is_err()
+        );
     }
 }
