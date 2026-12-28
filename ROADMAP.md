@@ -8,6 +8,13 @@ spatial-maker is a Rust and Swift tool that converts photos and videos to spatia
 - [#8](https://github.com/mrgnw/spatial-maker/issues/8) Property tests for the stereo renderer
 - [#10](https://github.com/mrgnw/spatial-maker/issues/10) Verify command that reads back stereo HEIC and MV-HEVC output
 
+## Re-encoding video that is already stereo
+
+Take side-by-side or over-under video and write MV-HEVC without running a depth model, then prove that the result matches its source.
+
+- `existing_stereo` mode: unpack the two eyes and keep the source's bit depth, color, frame times and projection
+- Compare every output with its source: eye size, frame count, bit depth, color, projection, audio tracks and swapped eyes. A mismatch fails the job
+
 ## Testing and CI
 
 - [#4](https://github.com/mrgnw/spatial-maker/issues/4) rustfmt and clippy gates
