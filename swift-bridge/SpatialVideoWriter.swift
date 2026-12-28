@@ -14,17 +14,27 @@ final class SpatialVideoWriter {
 	let width: Int
 	let height: Int
 	let fps: Double
+	let pixelFormat: InputPixelFormat
 	var frameIndex: Int64 = 0
 	var audio: AudioPassthrough?
 
-	init(outputURL: URL, audioSourceURL: URL?, width: Int, height: Int, fps: Double, spatial: SpatialMetadata) throws {
+	init(
+		outputURL: URL, audioSourceURL: URL?, width: Int, height: Int, fps: Double,
+		pixelFormat: InputPixelFormat, spatial: SpatialMetadata
+	) throws {
 		precondition(width > 0 && height > 0 && fps > 0)
+		precondition(pixelFormat == .rgb8 || (width % 2 == 0 && height % 2 == 0))
 		try? FileManager.default.removeItem(at: outputURL)
 		writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
 		self.width = width
 		self.height = height
 		self.fps = fps
+		self.pixelFormat = pixelFormat
 
+		var compression = spatial.compressionProperties()
+		if pixelFormat == .p010 {
+			compression[kVTCompressionPropertyKey_ProfileLevel] = kVTProfileLevel_HEVC_Main10_AutoLevel
+		}
 		videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
 			AVVideoCodecKey: AVVideoCodecType.hevc,
 			AVVideoWidthKey: width,
@@ -34,13 +44,13 @@ final class SpatialVideoWriter {
 				AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
 				AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
 			],
-			AVVideoCompressionPropertiesKey: spatial.compressionProperties(),
+			AVVideoCompressionPropertiesKey: compression,
 		])
 		videoInput.expectsMediaDataInRealTime = false
 		adaptor = AVAssetWriterInputTaggedPixelBufferGroupAdaptor(
 			assetWriterInput: videoInput,
 			sourcePixelBufferAttributes: [
-				kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA,
+				kCVPixelBufferPixelFormatTypeKey as String: pixelFormat.coreVideoType,
 				kCVPixelBufferWidthKey as String: width,
 				kCVPixelBufferHeightKey as String: height,
 			]
@@ -58,8 +68,8 @@ final class SpatialVideoWriter {
 	}
 
 	func append(left: UnsafePointer<UInt8>, right: UnsafePointer<UInt8>) throws {
-		let leftBuffer = try pixelBuffer(rgb: left)
-		let rightBuffer = try pixelBuffer(rgb: right)
+		let leftBuffer = try pixelBuffer(frame: left)
+		let rightBuffer = try pixelBuffer(frame: right)
 		let tagged = [
 			CMTaggedBuffer(tags: [.stereoView(.leftEye), .videoLayerID(0)], pixelBuffer: leftBuffer),
 			CMTaggedBuffer(tags: [.stereoView(.rightEye), .videoLayerID(1)], pixelBuffer: rightBuffer),
@@ -92,7 +102,7 @@ final class SpatialVideoWriter {
 		}
 	}
 
-	private func pixelBuffer(rgb: UnsafePointer<UInt8>) throws -> CVPixelBuffer {
+	private func pixelBuffer(frame: UnsafePointer<UInt8>) throws -> CVPixelBuffer {
 		guard let pool = adaptor.pixelBufferPool else { throw WriterError.append("no pixel buffer pool") }
 		var buffer: CVPixelBuffer?
 		guard CVPixelBufferPoolCreatePixelBuffer(nil, pool, &buffer) == kCVReturnSuccess, let buffer else {
@@ -100,6 +110,15 @@ final class SpatialVideoWriter {
 		}
 		CVPixelBufferLockBaseAddress(buffer, [])
 		defer { CVPixelBufferUnlockBaseAddress(buffer, []) }
+		if pixelFormat == .rgb8 {
+			copyRGB(frame, to: buffer)
+		} else {
+			copyBiPlanar(frame, to: buffer)
+		}
+		return buffer
+	}
+
+	private func copyRGB(_ rgb: UnsafePointer<UInt8>, to buffer: CVPixelBuffer) {
 		let bgra = CVPixelBufferGetBaseAddress(buffer)!.assumingMemoryBound(to: UInt8.self)
 		let bytesPerRow = CVPixelBufferGetBytesPerRow(buffer)
 		for y in 0..<height {
@@ -112,7 +131,35 @@ final class SpatialVideoWriter {
 				dst[x * 4 + 3] = 255
 			}
 		}
-		return buffer
+	}
+
+	private func copyBiPlanar(_ yuv: UnsafePointer<UInt8>, to buffer: CVPixelBuffer) {
+		precondition(CVPixelBufferGetPlaneCount(buffer) == 2)
+		let rowBytes = width * (pixelFormat == .p010 ? 2 : 1)
+		var src = yuv
+		for (plane, rows) in [height, height / 2].enumerated() {
+			let dst = CVPixelBufferGetBaseAddressOfPlane(buffer, plane)!
+			let bytesPerRow = CVPixelBufferGetBytesPerRowOfPlane(buffer, plane)
+			precondition(bytesPerRow >= rowBytes && CVPixelBufferGetHeightOfPlane(buffer, plane) >= rows)
+			for y in 0..<rows {
+				memcpy(dst + y * bytesPerRow, src, rowBytes)
+				src += rowBytes
+			}
+		}
+	}
+}
+
+enum InputPixelFormat: Int32 {
+	case rgb8 = 0
+	case nv12 = 1
+	case p010 = 2
+
+	var coreVideoType: OSType {
+		switch self {
+		case .rgb8: kCVPixelFormatType_32BGRA
+		case .nv12: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+		case .p010: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+		}
 	}
 }
 
@@ -232,12 +279,17 @@ public func spatialWriterCreate(
 	_ width: Int32,
 	_ height: Int32,
 	_ fps: Double,
+	_ pixelFormatCode: Int32,
 	_ baselineMicrometers: UInt32,
 	_ horizontalFOVMillidegrees: UInt32,
 	_ disparityAdjustment: Int32
 ) -> UnsafeMutableRawPointer? {
 	guard #available(macOS 14.0, *) else {
 		print("MV-HEVC encoding needs macOS 14 or later")
+		return nil
+	}
+	guard let pixelFormat = InputPixelFormat(rawValue: pixelFormatCode) else {
+		print("spatial writer: unknown pixel format \(pixelFormatCode)")
 		return nil
 	}
 	let outputURL = URL(fileURLWithPath: String(cString: outputPathPtr))
@@ -250,7 +302,8 @@ public func spatialWriterCreate(
 	do {
 		let writer = try SpatialVideoWriter(
 			outputURL: outputURL, audioSourceURL: audioURL,
-			width: Int(width), height: Int(height), fps: fps, spatial: spatial
+			width: Int(width), height: Int(height), fps: fps,
+			pixelFormat: pixelFormat, spatial: spatial
 		)
 		return Unmanaged.passRetained(writer).toOpaque()
 	} catch {
