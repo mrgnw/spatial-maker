@@ -21,20 +21,31 @@ extern "C" {
         baseline_micrometers: u32,
         horizontal_fov_millidegrees: u32,
         disparity_adjustment: i32,
+        error: *mut c_char,
+        error_capacity: usize,
     ) -> *mut c_void;
-    fn spatial_writer_append(writer: *mut c_void, left: *const u8, right: *const u8) -> i32;
-    fn spatial_writer_finish(writer: *mut c_void) -> i32;
-    fn spatial_writer_last_error() -> *const c_char;
+    fn spatial_writer_append(
+        writer: *mut c_void,
+        left: *const u8,
+        right: *const u8,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
+    fn spatial_writer_finish(
+        writer: *mut c_void,
+        error: *mut c_char,
+        error_capacity: usize,
+    ) -> i32;
 }
 
-fn writer_cause() -> String {
-	unsafe {
-		let pointer = spatial_writer_last_error();
-		if pointer.is_null() {
-			return "no cause reported".to_string();
-		}
-		CStr::from_ptr(pointer).to_string_lossy().into_owned()
+const ERROR_CAPACITY: usize = 512;
+
+fn writer_cause(cause: &[c_char]) -> String {
+	let text = unsafe { CStr::from_ptr(cause.as_ptr()) }.to_string_lossy();
+	if text.is_empty() {
+		return "no cause reported".to_string();
 	}
+	text.into_owned()
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -186,6 +197,7 @@ impl SpatialVideoWriter {
         assert!((-1.0..=1.0).contains(&metadata.disparity_adjustment));
         let output = path_to_cstring(output_path)?;
         let audio = audio_source.map(path_to_cstring).transpose()?;
+        let mut cause = [0 as c_char; ERROR_CAPACITY];
         let writer = unsafe {
             spatial_writer_create(
                 output.as_ptr(),
@@ -204,13 +216,15 @@ impl SpatialVideoWriter {
                     .horizontal_fov_degrees
                     .map_or(0, |degrees| (degrees * 1000.0).round() as u32),
                 (metadata.disparity_adjustment * 10000.0).round() as i32,
+                cause.as_mut_ptr(),
+                ERROR_CAPACITY,
             )
         };
         if writer.is_null() {
             return Err(SpatialError::Other(format!(
                 "Failed to start MV-HEVC writer for {}: {}",
                 output_path.display(),
-                writer_cause()
+                writer_cause(&cause)
             )));
         }
         Ok(Self {
@@ -237,11 +251,20 @@ impl SpatialVideoWriter {
         } = self.format;
         assert_eq!(left.len(), pixel_format.frame_bytes(width, height));
         assert_eq!(right.len(), pixel_format.frame_bytes(width, height));
-        let status = unsafe { spatial_writer_append(self.writer, left.as_ptr(), right.as_ptr()) };
+        let mut cause = [0 as c_char; ERROR_CAPACITY];
+        let status = unsafe {
+            spatial_writer_append(
+                self.writer,
+                left.as_ptr(),
+                right.as_ptr(),
+                cause.as_mut_ptr(),
+                ERROR_CAPACITY,
+            )
+        };
         if status != 0 {
             return Err(SpatialError::Other(format!(
                 "MV-HEVC frame append failed: {}",
-                writer_cause()
+                writer_cause(&cause)
             )));
         }
         Ok(())
@@ -250,11 +273,13 @@ impl SpatialVideoWriter {
     pub fn finish(self) -> SpatialResult<()> {
         let writer = self.writer;
         std::mem::forget(self);
-        let status = unsafe { spatial_writer_finish(writer) };
+        let mut cause = [0 as c_char; ERROR_CAPACITY];
+        let status =
+            unsafe { spatial_writer_finish(writer, cause.as_mut_ptr(), ERROR_CAPACITY) };
         if status != 0 {
             return Err(SpatialError::Other(format!(
                 "MV-HEVC finish failed: {}",
-                writer_cause()
+                writer_cause(&cause)
             )));
         }
         Ok(())
@@ -263,8 +288,9 @@ impl SpatialVideoWriter {
 
 impl Drop for SpatialVideoWriter {
     fn drop(&mut self) {
+        let mut cause = [0 as c_char; ERROR_CAPACITY];
         unsafe {
-            spatial_writer_finish(self.writer);
+            spatial_writer_finish(self.writer, cause.as_mut_ptr(), ERROR_CAPACITY);
         }
     }
 }

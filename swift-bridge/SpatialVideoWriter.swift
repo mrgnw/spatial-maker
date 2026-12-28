@@ -310,23 +310,17 @@ enum WriterError: Error {
 
 // MARK: - C API for Rust FFI
 
-private let lastErrorLock = NSLock()
-private var lastErrorPointer: UnsafeMutableRawPointer?
-
-private func recordError(_ message: String) {
-	let pointer = message.withCString { UnsafeMutableRawPointer(strdup($0)) }
-	lastErrorLock.lock()
-	free(lastErrorPointer)
-	lastErrorPointer = pointer
-	lastErrorLock.unlock()
-}
-
-@_cdecl("spatial_writer_last_error")
-public func spatialWriterLastError() -> UnsafePointer<CChar>? {
-	lastErrorLock.lock()
-	defer { lastErrorLock.unlock() }
-	guard let lastErrorPointer else { return nil }
-	return UnsafePointer(lastErrorPointer.assumingMemoryBound(to: CChar.self))
+private func writeError(
+	_ message: String,
+	into buffer: UnsafeMutablePointer<CChar>,
+	capacity: Int
+) {
+	guard capacity > 0 else { return }
+	message.withCString { source in
+		let count = min(strlen(source), capacity - 1)
+		buffer.assign(from: source, count: count)
+		buffer[count] = 0
+	}
 }
 
 @_cdecl("spatial_writer_create")
@@ -344,22 +338,24 @@ public func spatialWriterCreate(
 	_ colorFullRange: Bool,
 	_ baselineMicrometers: UInt32,
 	_ horizontalFOVMillidegrees: UInt32,
-	_ disparityAdjustment: Int32
+	_ disparityAdjustment: Int32,
+	_ errorBuffer: UnsafeMutablePointer<CChar>,
+	_ errorCapacity: Int
 ) -> UnsafeMutableRawPointer? {
 	guard #available(macOS 14.0, *) else {
-		recordError("MV-HEVC encoding needs macOS 14 or later")
+		writeError("MV-HEVC encoding needs macOS 14 or later", into: errorBuffer, capacity: errorCapacity)
 		return nil
 	}
 	guard let pixelFormat = InputPixelFormat(rawValue: pixelFormatCode) else {
-		recordError("unknown pixel format \(pixelFormatCode)")
+		writeError("unknown pixel format \(pixelFormatCode)", into: errorBuffer, capacity: errorCapacity)
 		return nil
 	}
 	guard let projection = Projection(rawValue: projectionCode) else {
-		recordError("unknown projection \(projectionCode)")
+		writeError("unknown projection \(projectionCode)", into: errorBuffer, capacity: errorCapacity)
 		return nil
 	}
 	guard VTIsStereoMVHEVCEncodeSupported() else {
-		recordError("this Mac cannot encode MV-HEVC")
+		writeError("this Mac cannot encode MV-HEVC", into: errorBuffer, capacity: errorCapacity)
 		return nil
 	}
 	let outputURL = URL(fileURLWithPath: String(cString: outputPathPtr))
@@ -382,7 +378,7 @@ public func spatialWriterCreate(
 			)
 			return Unmanaged.passRetained(writer).toOpaque()
 		} catch {
-			recordError("\(error)")
+			writeError("\(error)", into: errorBuffer, capacity: errorCapacity)
 			return nil
 		}
 	}
@@ -392,10 +388,12 @@ public func spatialWriterCreate(
 public func spatialWriterAppend(
 	_ writerPtr: UnsafeMutableRawPointer,
 	_ left: UnsafePointer<UInt8>,
-	_ right: UnsafePointer<UInt8>
+	_ right: UnsafePointer<UInt8>,
+	_ errorBuffer: UnsafeMutablePointer<CChar>,
+	_ errorCapacity: Int
 ) -> Int32 {
 	guard #available(macOS 14.0, *) else {
-		recordError("MV-HEVC encoding needs macOS 14 or later")
+		writeError("MV-HEVC encoding needs macOS 14 or later", into: errorBuffer, capacity: errorCapacity)
 		return -1
 	}
 	let writer = Unmanaged<SpatialVideoWriter>.fromOpaque(writerPtr).takeUnretainedValue()
@@ -404,16 +402,20 @@ public func spatialWriterAppend(
 			try writer.append(left: left, right: right)
 			return 0
 		} catch {
-			recordError("\(error)")
+			writeError("\(error)", into: errorBuffer, capacity: errorCapacity)
 			return -2
 		}
 	}
 }
 
 @_cdecl("spatial_writer_finish")
-public func spatialWriterFinish(_ writerPtr: UnsafeMutableRawPointer) -> Int32 {
+public func spatialWriterFinish(
+	_ writerPtr: UnsafeMutableRawPointer,
+	_ errorBuffer: UnsafeMutablePointer<CChar>,
+	_ errorCapacity: Int
+) -> Int32 {
 	guard #available(macOS 14.0, *) else {
-		recordError("MV-HEVC encoding needs macOS 14 or later")
+		writeError("MV-HEVC encoding needs macOS 14 or later", into: errorBuffer, capacity: errorCapacity)
 		return -1
 	}
 	let writer = Unmanaged<SpatialVideoWriter>.fromOpaque(writerPtr).takeRetainedValue()
@@ -422,7 +424,7 @@ public func spatialWriterFinish(_ writerPtr: UnsafeMutableRawPointer) -> Int32 {
 			try writer.finish()
 			return 0
 		} catch {
-			recordError("\(error)")
+			writeError("\(error)", into: errorBuffer, capacity: errorCapacity)
 			return -2
 		}
 	}
