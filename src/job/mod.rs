@@ -7,6 +7,7 @@ mod verify;
 use events::{emit, Event, Failure, Phase, Progress, Reason};
 use process::Watch;
 use spec::Job;
+pub use spec::{EyeOrder, Fullness, Packing};
 use std::convert::Infallible;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
