@@ -13,7 +13,9 @@ The output video must end where the source video ends, with the extra time on th
 
 ## Decision
 
-After the writer finishes, `src/mov_end.rs` rewrites the video timing in the `moov` box. Presented times do not change. Decode durations are redistributed so the last presented sample gets the remaining time, with composition offsets and the edit start adjusted to match. Writer timescales are 90000.
+After the writer finishes, `src/mov_end.rs` rewrites the video timing in the `moov` box. Presented times do not change. Each frame gets the duration the source stores for it, matched by presentation order, and the video ends where the source ends. Composition offsets and the edit start are adjusted to match. Writer timescales are 90000.
+
+Source durations are copied, not derived from the gaps between frames: with B-frames and a variable frame rate the two differ.
 
 The change is made to a copy (`sm-end-*`, cloned on APFS) that is then renamed over the output, so the output is never partly rewritten.
 

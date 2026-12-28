@@ -2,6 +2,7 @@ use crate::error::SpatialError;
 use crate::stall::{StallClock, TICK};
 use signal_hook::consts::SIGCONT;
 use signal_hook::SigId;
+use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -59,6 +60,11 @@ impl FrameTime {
 pub struct YuvFrame {
 	pub time: FrameTime,
 	pub data: Vec<u8>,
+}
+
+pub struct SourceTiming {
+	pub end: FrameTime,
+	pub durations: Vec<i64>,
 }
 
 #[derive(Debug)]
@@ -148,8 +154,8 @@ pub struct YuvDecoder {
 	errors: JoinHandle<String>,
 	frames: u64,
 	ended: bool,
-	last: Option<FrameTime>,
-	end: Option<FrameTime>,
+	delivered: Vec<FrameTime>,
+	timing: Option<SourceTiming>,
 	declared_end: Option<f64>,
 }
 
@@ -199,8 +205,8 @@ impl YuvDecoder {
 			errors,
 			frames: 0,
 			ended: false,
-			last: None,
-			end: None,
+			delivered: Vec::new(),
+			timing: None,
 			declared_end,
 		})
 	}
@@ -217,8 +223,8 @@ impl YuvDecoder {
 		self.format
 	}
 
-	pub fn end(&self) -> Option<FrameTime> {
-		self.end
+	pub fn timing(&self) -> Option<&SourceTiming> {
+		self.timing.as_ref()
 	}
 
 	pub async fn next_frame(&mut self) -> Result<Option<YuvFrame>, DecodeError> {
@@ -243,7 +249,7 @@ impl YuvDecoder {
 			self.finish().await?;
 			return match filled {
 				0 => {
-					self.end = self.last_frame_end().await?;
+					self.timing = self.source_timing().await?;
 					Ok(None)
 				}
 				_ => Err(DecodeError::Media(format!("partial frame of {filled} bytes"))),
@@ -252,7 +258,7 @@ impl YuvDecoder {
 
 		let time = time.ok_or_else(|| DecodeError::Media("frame without a presentation time".to_string()))?;
 		self.frames += 1;
-		self.last = Some(time);
+		self.delivered.push(time);
 		self.ended = false;
 		Ok(Some(YuvFrame { time, data }))
 	}
@@ -285,38 +291,18 @@ impl YuvDecoder {
 		self.check_complete().await
 	}
 
-	async fn last_frame_end(&self) -> Result<Option<FrameTime>, DecodeError> {
-		let last = self.last.expect("a finished stream has a frame");
+	async fn source_timing(&self) -> Result<Option<SourceTiming>, DecodeError> {
+		let last = *self.delivered.last().expect("a finished stream has a frame");
 		let ticks_per_second = f64::from(last.timebase_den) / f64::from(last.timebase_num);
-		let at = |seconds: f64| {
-			let pts = (seconds * ticks_per_second).round() as i64;
-			(pts > last.pts).then_some(FrameTime { pts, ..last })
-		};
-		if let Some(end) = self.declared_end.and_then(at) {
-			return Ok(Some(end));
-		}
-		let mut child = Command::new("ffprobe")
-			.args(["-v", "error", "-select_streams", "V:0"])
-			.args(["-read_intervals", &format!("{:.6}%", last.seconds().max(0.0))])
-			.args(["-show_entries", "frame=duration_time", "-of", "default=nw=1:nk=1"])
-			.arg(&self.input)
-			.stdin(Stdio::null())
-			.stdout(Stdio::piped())
-			.stderr(Stdio::null())
-			.kill_on_drop(true)
-			.spawn()
-			.map_err(|e| DecodeError::ToolUnavailable(format!("ffprobe: {e}")))?;
-		let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
-		let read_error = |e| DecodeError::Media(format!("cannot read the last frame: {e}"));
-		let mut duration = None;
-		while let Some(line) = self.stall.limit(lines.next_line()).await?.map_err(read_error)? {
-			duration = line.parse::<f64>().ok();
-		}
-		let status = self.stall.limit(child.wait()).await?.map_err(read_error)?;
-		if !status.success() {
-			return Err(DecodeError::Media(format!("cannot read the last frame: ffprobe {status}")));
-		}
-		Ok(duration.and_then(|seconds| at(last.seconds() + seconds)))
+		let ticks = |seconds: f64| (seconds * ticks_per_second).round() as i64;
+		let stored = packet_durations(&self.input, &self.stall, ticks).await?;
+		let durations: Option<Vec<i64>> =
+			self.delivered.iter().map(|time| stored.get(&time.pts).copied()).collect();
+		Ok(durations.map(|durations| {
+			let by_last_frame = last.pts + durations.last().expect("one per frame");
+			let declared = self.declared_end.map(ticks).filter(|&end| end > last.pts);
+			SourceTiming { end: FrameTime { pts: declared.unwrap_or(by_last_frame), ..last }, durations }
+		}))
 	}
 
 	async fn check_complete(&self) -> Result<(), DecodeError> {
@@ -375,6 +361,39 @@ async fn scan_packets(input: &Path, stall: &Stall) -> Result<Packets, DecodeErro
 		return Err(DecodeError::Media(format!("cannot count packets: ffprobe {status}")));
 	}
 	Ok(packets)
+}
+
+async fn packet_durations(
+	input: &Path,
+	stall: &Stall,
+	ticks: impl Fn(f64) -> i64,
+) -> Result<HashMap<i64, i64>, DecodeError> {
+	let mut child = Command::new("ffprobe")
+		.args(["-v", "error", "-select_streams", "V:0"])
+		.args(["-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0"])
+		.arg(input)
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::null())
+		.kill_on_drop(true)
+		.spawn()
+		.map_err(|e| DecodeError::ToolUnavailable(format!("ffprobe: {e}")))?;
+	let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+	let read_error = |e| DecodeError::Media(format!("cannot read frame durations: {e}"));
+	let mut durations = HashMap::new();
+	while let Some(line) = stall.limit(lines.next_line()).await?.map_err(read_error)? {
+		let mut fields = line.split(',').map(str::parse::<f64>);
+		if let (Some(Ok(time)), Some(Ok(duration))) = (fields.next(), fields.next()) {
+			if ticks(duration) > 0 {
+				durations.insert(ticks(time), ticks(duration));
+			}
+		}
+	}
+	let status = stall.limit(child.wait()).await?.map_err(read_error)?;
+	if !status.success() {
+		return Err(DecodeError::Media(format!("cannot read frame durations: ffprobe {status}")));
+	}
+	Ok(durations)
 }
 
 async fn read_stderr(stderr: ChildStderr, times: mpsc::Sender<FrameTime>) -> String {
@@ -574,17 +593,24 @@ mod tests {
 			let args = ["-v", "error", "-i", base.to_str().unwrap(), "-c", "copy", "-output_ts_offset", "5"];
 			run("ffmpeg", &args, &path);
 
-			let (decoder, _) = decode(&path).await.unwrap();
+			let (decoder, frames) = decode(&path).await.unwrap();
+			let timing = decoder.timing().expect("the source stores it");
 			let json = probe_json(&path, "stream=start_time,duration:frame=pts_time,duration_time");
 			let seconds = |value: &serde_json::Value| value.as_str().unwrap().parse::<f64>().unwrap();
+			let probed = json["frames"].as_array().unwrap();
+			assert_eq!(timing.durations.len(), frames.len());
+			for (&ticks, frame) in timing.durations.iter().zip(probed) {
+				let duration = FrameTime { pts: ticks, ..timing.end }.seconds();
+				assert!((duration - seconds(&frame["duration_time"])).abs() <= 0.001, "{name}: {duration}");
+			}
 			let expected = if name.ends_with(".mp4") {
 				let track = &json["streams"][0];
 				seconds(&track["start_time"]) + seconds(&track["duration"])
 			} else {
-				let last = json["frames"].as_array().unwrap().last().unwrap();
+				let last = probed.last().unwrap();
 				seconds(&last["pts_time"]) + seconds(&last["duration_time"])
 			};
-			let end = decoder.end().expect("the source stores it").seconds();
+			let end = timing.end.seconds();
 			assert!((end - expected).abs() <= 0.001, "{name}: ends at {end}, not {expected}");
 		}
 	}

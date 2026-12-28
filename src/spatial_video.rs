@@ -1,4 +1,4 @@
-use crate::decode::FrameTime;
+use crate::decode::{FrameTime, SourceTiming};
 use crate::error::{SpatialError, SpatialResult};
 use crate::mov_end;
 use crate::fov::DEFAULT_HORIZONTAL_FOV_DEGREES;
@@ -290,19 +290,32 @@ impl SpatialVideoWriter {
         Ok(())
     }
 
-    pub fn finish_at(mut self, end: FrameTime) -> SpatialResult<()> {
+    pub fn finish_with(mut self, timing: &SourceTiming) -> SpatialResult<()> {
         let Some((first, last)) = self.times else {
             return self.finish();
         };
+        let end = timing.end;
         if end.seconds() <= last.seconds() {
             return Err(SpatialError::Other(format!("end {end:?} is not after the last frame {last:?}")));
         }
         let seconds = end.seconds() - first.seconds();
-        let ticks = (seconds * f64::from(mov_end::TIMESCALE)).round() as u64;
+        let length = (seconds * f64::from(mov_end::TIMESCALE)).round() as u64;
+        let scale = i128::from(mov_end::TIMESCALE) * i128::from(end.timebase_num);
+        let den = i128::from(end.timebase_den);
+        let rescaled = |ticks: i128| (ticks * scale + den / 2) / den;
+        let durations: Vec<i64> = timing
+            .durations
+            .iter()
+            .scan(0, |total, &ticks| {
+                let from = rescaled(*total);
+                *total += i128::from(ticks);
+                Some((rescaled(*total) - from) as i64)
+            })
+            .collect();
         let output = std::mem::take(&mut self.output);
         self.finish()?;
-        mov_end::set_video_duration(&output, ticks)
-            .map_err(|e| SpatialError::Other(format!("cannot set the video end: {e}")))
+        mov_end::set_video_timing(&output, &durations, length)
+            .map_err(|e| SpatialError::Other(format!("cannot set the video timing: {e}")))
     }
 
     pub fn finish(mut self) -> SpatialResult<()> {

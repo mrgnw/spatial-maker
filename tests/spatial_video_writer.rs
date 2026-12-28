@@ -1,7 +1,7 @@
 #![cfg(all(target_os = "macos", feature = "coreml"))]
 
 use serde_json::Value;
-use spatial_maker::decode::FrameTime;
+use spatial_maker::decode::{FrameTime, SourceTiming};
 use spatial_maker::spatial_video::{
     ColorTags, PixelFormat, Projection, SpatialMetadata, SpatialVideoWriter, VideoFormat,
 };
@@ -850,7 +850,9 @@ fn an_end_time_sets_the_last_frame_and_keeps_the_audio() {
     for index in 0..15 {
         writer.append_raw(&eye, &eye, at(index)).unwrap();
     }
-    writer.finish_at(at(30)).unwrap();
+    let mut durations = vec![1; 15];
+    durations[14] = 16;
+    writer.finish_with(&SourceTiming { end: at(30), durations }).unwrap();
 
     let seconds = |selector: &str| -> f64 {
         let args = [

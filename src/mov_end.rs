@@ -12,21 +12,22 @@ fn invalid(detail: &str) -> io::Error {
 	io::Error::new(io::ErrorKind::InvalidData, detail.to_string())
 }
 
-pub(crate) fn set_video_duration(path: &Path, ticks: u64) -> io::Result<()> {
+pub(crate) fn set_video_timing(path: &Path, durations: &[i64], length: u64) -> io::Result<()> {
 	let mut name = OsString::from("sm-end-");
 	name.push(path.file_name().ok_or_else(|| invalid("no file name"))?);
 	let copy = path.with_file_name(name);
-	let replaced =
-		fs::copy(path, &copy).and_then(|_| rewrite(&copy, ticks)).and_then(|()| fs::rename(&copy, path));
+	let replaced = fs::copy(path, &copy)
+		.and_then(|_| rewrite(&copy, durations, length))
+		.and_then(|()| fs::rename(&copy, path));
 	if replaced.is_err() {
 		let _ = fs::remove_file(&copy);
 	}
 	replaced
 }
 
-fn rewrite(path: &Path, ticks: u64) -> io::Result<()> {
+fn rewrite(path: &Path, durations: &[i64], length: u64) -> io::Result<()> {
 	let mut file = OpenOptions::new().read(true).write(true).open(path)?;
-	let length = file.metadata()?.len();
+	let file_size = file.metadata()?.len();
 	let mut at = 0;
 	let moov_size = loop {
 		let mut header = [0; 16];
@@ -37,10 +38,10 @@ fn rewrite(path: &Path, ticks: u64) -> io::Result<()> {
 			file.read_exact(&mut header[8..])?;
 			size = u64::from_be_bytes(header[8..].try_into().unwrap());
 		}
-		if &header[4..8] == b"moov" && at + size == length && size <= MOOV_LIMIT {
+		if &header[4..8] == b"moov" && at + size == file_size && size <= MOOV_LIMIT {
 			break size as usize;
 		}
-		if size < 8 || at + size >= length {
+		if size < 8 || at + size >= file_size {
 			return Err(invalid("the movie header is not at the end of the file"));
 		}
 		at += size;
@@ -48,7 +49,7 @@ fn rewrite(path: &Path, ticks: u64) -> io::Result<()> {
 	let mut moov = vec![0; moov_size];
 	file.seek(SeekFrom::Start(at))?;
 	file.read_exact(&mut moov)?;
-	patch(&mut moov, ticks)?;
+	patch(&mut moov, durations, length)?;
 	file.seek(SeekFrom::Start(at))?;
 	file.write_all(&moov)?;
 	file.set_len(at + moov.len() as u64)?;
@@ -189,18 +190,18 @@ struct Timing {
 	shown_from: u32,
 }
 
-fn retime(shown: &[i64], length: i64) -> io::Result<Timing> {
-	let mut ordered = shown.to_vec();
-	ordered.sort_unstable();
-	let (Some(&first), Some(&last)) = (ordered.first(), ordered.last()) else {
-		return Err(invalid("no samples"));
-	};
-	let mut intervals = ordered.windows(2).map(|pair| pair[1] - pair[0]);
-	let mut durations = Vec::with_capacity(shown.len());
-	for &time in shown {
-		let duration = if time == last { Some(first + length - last) } else { intervals.next() };
-		let duration = duration.and_then(|duration| u32::try_from(duration).ok()).filter(|&ticks| ticks > 0);
-		durations.push(duration.ok_or_else(|| invalid("a frame would have no duration"))?);
+fn retime(shown: &[i64], lasting: &[i64]) -> io::Result<Timing> {
+	if shown.len() != lasting.len() {
+		return Err(invalid("the file does not hold one sample per frame"));
+	}
+	let mut presented: Vec<usize> = (0..shown.len()).collect();
+	presented.sort_unstable_by_key(|&sample| shown[sample]);
+	let mut durations = vec![0; shown.len()];
+	for (sample, &duration) in presented.into_iter().zip(lasting) {
+		durations[sample] = u32::try_from(duration)
+			.ok()
+			.filter(|&ticks| ticks > 0)
+			.ok_or_else(|| invalid("a frame would have no duration"))?;
 	}
 	let decoded: Vec<i64> = durations
 		.iter()
@@ -216,7 +217,7 @@ fn retime(shown: &[i64], length: i64) -> io::Result<Timing> {
 	Ok(Timing { offsets: offsets.collect::<io::Result<_>>()?, durations, shown_from: field(delay)? })
 }
 
-fn patch(moov: &mut Vec<u8>, ticks: u64) -> io::Result<()> {
+fn patch(moov: &mut Vec<u8>, lasting: &[i64], length: u64) -> io::Result<()> {
 	let root = 0..moov.len();
 	let mvhd = child(moov, &root, b"mvhd")?;
 	let track = video_track(moov)?;
@@ -261,16 +262,20 @@ fn patch(moov: &mut Vec<u8>, ticks: u64) -> io::Result<()> {
 			shown
 		})
 		.collect();
-	let timing = retime(&shown, i64::try_from(ticks).map_err(|_| invalid("bad duration"))?)?;
+	if shown.iter().any(|&time| u64::try_from(time).map_or(true, |time| time >= length)) {
+		return Err(invalid("a frame falls outside the video"));
+	}
+	let timing = retime(&shown, lasting)?;
 
 	let video = Field::new(moov, &tkhd, 28, 36);
-	let video_duration = (video.get(moov) + ticks)
+	let video_duration = (video.get(moov) + length)
 		.checked_sub(segment.get(moov))
 		.ok_or_else(|| invalid("the edit is longer than its track"))?;
 	video.set(moov, video_duration)?;
-	segment.set(moov, ticks)?;
+	segment.set(moov, length)?;
 	media_time.set(moov, u64::from(timing.shown_from))?;
-	Field::new(moov, &mdhd, 24, 32).set(moov, ticks)?;
+	let media = timing.durations.iter().map(|&ticks| u64::from(ticks)).sum();
+	Field::new(moov, &mdhd, 24, 32).set(moov, media)?;
 	let mut longest = 0;
 	for (name, trak) in children(moov, &root) {
 		if &name == b"trak" {
@@ -302,15 +307,13 @@ mod tests {
 	}
 
 	#[test]
-	fn the_last_presented_sample_takes_the_rest_of_the_length() {
+	fn each_duration_follows_its_presentation_time() {
 		let reordered = [0, 120, 40, 20, 100, 60];
-		for (length, last) in [(1000, 880), (121, 1)] {
-			let timing = retime(&reordered, length).unwrap();
-			assert_eq!(presented(&timing), reordered);
-			assert_eq!(timing.durations, [20, last, 20, 20, 40, 20]);
-			assert_eq!(timing.durations.iter().map(|&ticks| i64::from(ticks)).sum::<i64>(), length);
-		}
-		assert!(retime(&reordered, 120).is_err());
+		let timing = retime(&reordered, &[1, 2, 3, 4, 5, 6]).unwrap();
+		assert_eq!(presented(&timing), reordered);
+		assert_eq!(timing.durations, [1, 6, 3, 2, 5, 4]);
+		assert!(retime(&reordered, &[1, 2, 3, 4, 5]).is_err());
+		assert!(retime(&reordered, &[1, 2, 3, 4, 5, 0]).is_err());
 	}
 
 	#[test]
@@ -320,7 +323,7 @@ mod tests {
 		let bytes = [&16u32.to_be_bytes()[..], b"mdat", &[7; 8], &8u32.to_be_bytes(), b"moov"].concat();
 		fs::write(&path, &bytes).unwrap();
 
-		assert!(set_video_duration(&path, 90000).is_err());
+		assert!(set_video_timing(&path, &[3000], 90000).is_err());
 		assert_eq!(fs::read(&path).unwrap(), bytes);
 		assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
 	}

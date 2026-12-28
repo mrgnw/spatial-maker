@@ -33,16 +33,19 @@ fn run(command: &mut Command) -> Vec<u8> {
 	output.stdout
 }
 
-fn frame_seconds(path: &Path) -> Vec<f64> {
+fn frame_spans(path: &Path) -> Vec<(f64, f64)> {
 	let mut command = Command::new("ffprobe");
 	command
-		.args(["-v", "error", "-select_streams", "V:0", "-show_entries", "frame=pts_time"])
-		.args(["-of", "default=nw=1:nk=1"])
+		.args(["-v", "error", "-select_streams", "V:0", "-show_frames"])
+		.args(["-show_entries", "frame=pts_time,duration_time", "-of", "csv=p=0"])
 		.arg(path);
 	String::from_utf8(run(&mut command))
 		.unwrap()
-		.split_whitespace()
-		.map(|time| time.parse().unwrap())
+		.lines()
+		.filter_map(|line| {
+			let mut fields = line.split(',').map(str::parse);
+			Some((fields.next()?.ok()?, fields.next()?.ok()?))
+		})
 		.collect()
 }
 
@@ -83,8 +86,8 @@ async fn unpack(
 		let [left, right] = splitter.split(&frame.data);
 		writer.append_raw(&left, &right, frame.time).unwrap();
 	}
-	match decoder.end() {
-		Some(end) => writer.finish_at(end).unwrap(),
+	match decoder.timing() {
+		Some(timing) => writer.finish_with(timing).unwrap(),
 		None => writer.finish().unwrap(),
 	}
 	(width, height)
@@ -120,13 +123,18 @@ fn assignment(output: &Path, halves: &[Vec<u8>; 2], width: u32, height: u32) -> 
 	first
 }
 
-fn assert_same_times(source: &Path, output: &Path, name: &str) {
-	let (expected, written) = (frame_seconds(source), frame_seconds(output));
+fn assert_same_frames(source: &Path, output: &Path, name: &str) {
+	let (expected, written) = (frame_spans(source), frame_spans(output));
 	assert_eq!(written.len(), expected.len(), "{name} frame count");
-	let offset = written[0] - expected[0];
-	let worst = written.iter().zip(&expected).map(|(w, e)| (w - e - offset).abs()).fold(0.0, f64::max);
-	println!("{name}: {} frames, worst time error {:.6} ms", written.len(), worst * 1000.0);
-	assert!(worst <= 0.001, "{name}: a frame time is off by {worst} s");
+	let offset = written[0].0 - expected[0].0;
+	for (index, (&(time, duration), &(source_time, source_duration))) in
+		written.iter().zip(&expected).enumerate()
+	{
+		let moved = time - source_time - offset;
+		assert!(moved.abs() <= 0.001, "{name} frame {index}: {moved} s off its time");
+		let longer = duration - source_duration;
+		assert!(longer.abs() <= 0.001, "{name} frame {index}: lasts {duration} s, not {source_duration} s");
+	}
 	let error = video_length(output) - video_length(source);
 	assert!(error.abs() <= 0.001, "{name}: the video ends {error} s off");
 }
@@ -143,7 +151,7 @@ async fn unpacked_fixtures_keep_frame_times_and_eyes() {
 		{
 			let output = dir.path().join(format!("{name}-{expected:?}.mov"));
 			let (width, height) = unpack(&source, &output, packing, fullness, eye_order).await;
-			assert_same_times(&source, &output, name);
+			assert_same_frames(&source, &output, name);
 			let halves = source_halves(&source, packing, width, height);
 			assert_eq!(assignment(&output, &halves, width, height), expected, "{name}");
 		}
@@ -163,34 +171,40 @@ fn video_length(path: &Path) -> f64 {
 	String::from_utf8(run(&mut command)).unwrap().trim().parse().unwrap()
 }
 
-fn clip_ending_on(dir: &Path, name: &str, b_frames: &str, last_ticks: u32) -> PathBuf {
+fn clip_ending_on(dir: &Path, name: &str, filter: &str, b_frames: &str, last_ticks: u32) -> PathBuf {
 	let even = dir.join(format!("{name}-even.mp4"));
 	let source = "testsrc2=s=320x180:r=30:d=0.5";
-	let args = ["-f", "lavfi", "-i", source, "-c:v", "libx264", "-bf", b_frames, "-pix_fmt", "yuv420p"];
-	ffmpeg(&[&args[..], &["-video_track_timescale", "90000"]].concat(), &even);
+	let mut args = vec!["-f", "lavfi", "-i", source, "-vf", filter, "-c:v", "libx264", "-bf", b_frames];
+	args.extend(["-pix_fmt", "yuv420p", "-fps_mode", "passthrough", "-enc_time_base", "1/90000"]);
+	args.extend(["-video_track_timescale", "90000"]);
+	ffmpeg(&args, &even);
 	let path = dir.join(format!("{name}.mp4"));
-	let filter = format!("setts=pts=PTS:dts=DTS:duration='if(eq(N,14),{last_ticks},DURATION)'");
-	ffmpeg(&["-i", even.to_str().unwrap(), "-c", "copy", "-bsf:v", &filter], &path);
+	let last = format!("setts=pts=PTS:dts=DTS:duration='if(eq(N,14),{last_ticks},DURATION)'");
+	ffmpeg(&["-i", even.to_str().unwrap(), "-c", "copy", "-bsf:v", &last], &path);
 	path
 }
 
 #[tokio::test]
-async fn the_last_frame_keeps_its_source_duration() {
+async fn every_frame_keeps_its_source_time_and_duration() {
+	const EVEN: &str = "null";
+	const VARIABLE: &str = "settb=1/90000,setpts='(N+floor(N/8)+0.2*mod(N,3))/30/TB'";
 	let dir = tempfile::tempdir().unwrap();
-	let cases = [("long", "0", 90000), ("short", "0", 900), ("b_long", "2", 90000), ("b_short", "2", 900)];
-	for (name, b_frames, last_ticks) in cases {
-		let source = clip_ending_on(dir.path(), name, b_frames, last_ticks);
-		let length = video_length(&source);
-		let made = 14.0 / 30.0 + f64::from(last_ticks) / 90000.0;
-		assert!((length - made).abs() < 0.001, "{name}: the clip lasts {length}");
+	for (name, filter, b_frames, last_ticks) in [
+		("long", EVEN, "0", 90000),
+		("short", EVEN, "0", 900),
+		("b_long", EVEN, "2", 90000),
+		("b_short", EVEN, "2", 900),
+		("vfr_b_long", VARIABLE, "2", 90000),
+		("vfr_b_short", VARIABLE, "2", 900),
+	] {
+		let source = clip_ending_on(dir.path(), name, filter, b_frames, last_ticks);
+		let last = frame_spans(&source).last().unwrap().1;
+		assert!((last - f64::from(last_ticks) / 90000.0).abs() < 0.001, "{name}: the clip ends on {last} s");
 
 		let output = dir.path().join(format!("{name}.mov"));
 		unpack(&source, &output, Packing::SideBySide, Fullness::Full, EyeOrder::LeftFirst).await;
-		assert_same_times(&source, &output, name);
 		assert!(has_b_frames(&output), "{name}: the test needs a reordered output");
-		let last = last_frame_duration(&output);
-		let expected = f64::from(last_ticks) / 90000.0;
-		assert!((last - expected).abs() <= 0.001, "{name}: the last presented frame lasts {last} s");
+		assert_same_frames(&source, &output, name);
 	}
 }
 
@@ -201,13 +215,4 @@ fn has_b_frames(path: &Path) -> bool {
 		.args(["-of", "default=nw=1:nk=1"])
 		.arg(path);
 	String::from_utf8(run(&mut command)).unwrap().trim() != "0"
-}
-
-fn last_frame_duration(path: &Path) -> f64 {
-	let mut command = Command::new("ffprobe");
-	command
-		.args(["-v", "error", "-select_streams", "V:0", "-show_entries", "frame=duration_time"])
-		.args(["-of", "default=nw=1:nk=1"])
-		.arg(path);
-	String::from_utf8(run(&mut command)).unwrap().split_whitespace().last().unwrap().parse().unwrap()
 }
