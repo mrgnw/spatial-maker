@@ -310,6 +310,25 @@ enum WriterError: Error {
 
 // MARK: - C API for Rust FFI
 
+private let lastErrorLock = NSLock()
+private var lastErrorPointer: UnsafeMutableRawPointer?
+
+private func recordError(_ message: String) {
+	let pointer = message.withCString { UnsafeMutableRawPointer(strdup($0)) }
+	lastErrorLock.lock()
+	free(lastErrorPointer)
+	lastErrorPointer = pointer
+	lastErrorLock.unlock()
+}
+
+@_cdecl("spatial_writer_last_error")
+public func spatialWriterLastError() -> UnsafePointer<CChar>? {
+	lastErrorLock.lock()
+	defer { lastErrorLock.unlock() }
+	guard let lastErrorPointer else { return nil }
+	return UnsafePointer(lastErrorPointer.assumingMemoryBound(to: CChar.self))
+}
+
 @_cdecl("spatial_writer_create")
 public func spatialWriterCreate(
 	_ outputPathPtr: UnsafePointer<CChar>,
@@ -328,19 +347,19 @@ public func spatialWriterCreate(
 	_ disparityAdjustment: Int32
 ) -> UnsafeMutableRawPointer? {
 	guard #available(macOS 14.0, *) else {
-		print("MV-HEVC encoding needs macOS 14 or later")
+		recordError("MV-HEVC encoding needs macOS 14 or later")
 		return nil
 	}
 	guard let pixelFormat = InputPixelFormat(rawValue: pixelFormatCode) else {
-		print("spatial writer: unknown pixel format \(pixelFormatCode)")
+		recordError("unknown pixel format \(pixelFormatCode)")
 		return nil
 	}
 	guard let projection = Projection(rawValue: projectionCode) else {
-		print("spatial writer: unknown projection \(projectionCode)")
+		recordError("unknown projection \(projectionCode)")
 		return nil
 	}
 	guard VTIsStereoMVHEVCEncodeSupported() else {
-		print("spatial writer: this Mac cannot encode MV-HEVC")
+		recordError("this Mac cannot encode MV-HEVC")
 		return nil
 	}
 	let outputURL = URL(fileURLWithPath: String(cString: outputPathPtr))
@@ -363,7 +382,7 @@ public func spatialWriterCreate(
 			)
 			return Unmanaged.passRetained(writer).toOpaque()
 		} catch {
-			print("spatial writer: \(error)")
+			recordError("\(error)")
 			return nil
 		}
 	}
@@ -375,14 +394,17 @@ public func spatialWriterAppend(
 	_ left: UnsafePointer<UInt8>,
 	_ right: UnsafePointer<UInt8>
 ) -> Int32 {
-	guard #available(macOS 14.0, *) else { return -1 }
+	guard #available(macOS 14.0, *) else {
+		recordError("MV-HEVC encoding needs macOS 14 or later")
+		return -1
+	}
 	let writer = Unmanaged<SpatialVideoWriter>.fromOpaque(writerPtr).takeUnretainedValue()
 	return autoreleasepool {
 		do {
 			try writer.append(left: left, right: right)
 			return 0
 		} catch {
-			print("spatial writer: \(error)")
+			recordError("\(error)")
 			return -2
 		}
 	}
@@ -390,14 +412,17 @@ public func spatialWriterAppend(
 
 @_cdecl("spatial_writer_finish")
 public func spatialWriterFinish(_ writerPtr: UnsafeMutableRawPointer) -> Int32 {
-	guard #available(macOS 14.0, *) else { return -1 }
+	guard #available(macOS 14.0, *) else {
+		recordError("MV-HEVC encoding needs macOS 14 or later")
+		return -1
+	}
 	let writer = Unmanaged<SpatialVideoWriter>.fromOpaque(writerPtr).takeRetainedValue()
 	return autoreleasepool {
 		do {
 			try writer.finish()
 			return 0
 		} catch {
-			print("spatial writer: \(error)")
+			recordError("\(error)")
 			return -2
 		}
 	}

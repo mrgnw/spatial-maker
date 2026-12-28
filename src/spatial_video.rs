@@ -1,7 +1,7 @@
 use crate::error::{SpatialError, SpatialResult};
 use crate::fov::DEFAULT_HORIZONTAL_FOV_DEGREES;
 use image::DynamicImage;
-use std::ffi::{c_void, CString};
+use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
 use std::path::Path;
 
@@ -24,6 +24,17 @@ extern "C" {
     ) -> *mut c_void;
     fn spatial_writer_append(writer: *mut c_void, left: *const u8, right: *const u8) -> i32;
     fn spatial_writer_finish(writer: *mut c_void) -> i32;
+    fn spatial_writer_last_error() -> *const c_char;
+}
+
+fn writer_cause() -> String {
+	unsafe {
+		let pointer = spatial_writer_last_error();
+		if pointer.is_null() {
+			return "no cause reported".to_string();
+		}
+		CStr::from_ptr(pointer).to_string_lossy().into_owned()
+	}
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -197,8 +208,9 @@ impl SpatialVideoWriter {
         };
         if writer.is_null() {
             return Err(SpatialError::Other(format!(
-                "Failed to start MV-HEVC writer for {}",
-                output_path.display()
+                "Failed to start MV-HEVC writer for {}: {}",
+                output_path.display(),
+                writer_cause()
             )));
         }
         Ok(Self {
@@ -228,8 +240,8 @@ impl SpatialVideoWriter {
         let status = unsafe { spatial_writer_append(self.writer, left.as_ptr(), right.as_ptr()) };
         if status != 0 {
             return Err(SpatialError::Other(format!(
-                "MV-HEVC frame append failed ({})",
-                status
+                "MV-HEVC frame append failed: {}",
+                writer_cause()
             )));
         }
         Ok(())
@@ -241,8 +253,8 @@ impl SpatialVideoWriter {
         let status = unsafe { spatial_writer_finish(writer) };
         if status != 0 {
             return Err(SpatialError::Other(format!(
-                "MV-HEVC finish failed ({})",
-                status
+                "MV-HEVC finish failed: {}",
+                writer_cause()
             )));
         }
         Ok(())
