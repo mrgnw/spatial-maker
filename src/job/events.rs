@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 const DETAIL_LIMIT: usize = 1000;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(500);
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 
 #[derive(Serialize, Clone, Copy)]
 #[serde(rename_all = "snake_case")]
@@ -106,12 +107,22 @@ impl Progress {
 		assert!(pct >= self.pct && pct <= 100.0);
 		self.pct = pct;
 		if self.written.elapsed() >= PROGRESS_INTERVAL {
-			emit(&Event::Progress {
-				phase: self.phase,
-				pct,
-				fps: None,
-			});
-			self.written = Instant::now();
+			self.write();
 		}
+	}
+
+	pub fn heartbeat(&mut self) {
+		if self.written.elapsed() >= HEARTBEAT_INTERVAL {
+			self.write();
+		}
+	}
+
+	fn write(&mut self) {
+		emit(&Event::Progress {
+			phase: self.phase,
+			pct: self.pct,
+			fps: None,
+		});
+		self.written = Instant::now();
 	}
 }
