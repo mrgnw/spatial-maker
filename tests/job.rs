@@ -1,16 +1,18 @@
 use serde_json::{json, Value};
 use std::fs;
+use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_spatial-maker");
 const STEREO_SBS: &str = "testsrc2=s=320x180:r=24:d=1,split[a][b];[a][b]hstack";
 const HDR_SBS: &str = "testsrc2=s=320x180:r=24:d=1,split[a][b];[a][b]hstack,setparams=color_trc=smpte2084";
+const MONO_AFTER_STEREO_OPENING: &str = "testsrc2=s=640x180:r=24:d=2[m];testsrc2=s=320x180:r=24:d=2,split[a][b];[a][b]hstack[s];[m][s]overlay=enable='lt(t,0.2)'";
 
 struct Sandbox {
 	_root: TempDir,
@@ -310,6 +312,75 @@ fn rejects_unsuitable_sources() {
 		let clip = sandbox.clip(name, filter, encoder);
 		assert_fails(&sandbox.run(&sandbox.job(&clip)), reason, "");
 	}
+}
+
+#[test]
+fn rejects_sources_too_plain_to_judge() {
+	let sandbox = Sandbox::new();
+	let cases = [
+		("gray.mp4", "color=c=gray:s=640x180:r=24:d=1", "enough detail"),
+		(
+			"sky.mp4",
+			"color=s=640x180:r=24:d=1,format=gray,geq=lum='Y'",
+			"enough detail",
+		),
+		(
+			"brief.mp4",
+			"testsrc2=s=640x180:r=24:d=2,drawbox=c=black:t=fill:enable='not(between(t,0.4,0.6))'",
+			"blocks match",
+		),
+	];
+	for (name, filter, detail) in cases {
+		let clip = sandbox.clip(name, filter, &["-pix_fmt", "yuv420p"]);
+		assert_fails(&sandbox.run(&sandbox.job(&clip)), "not_stereo", detail);
+	}
+}
+
+#[test]
+fn samples_stay_inside_a_video_shorter_than_its_audio() {
+	let sandbox = Sandbox::new();
+	let audio = [
+		"-f",
+		"lavfi",
+		"-i",
+		"sine=d=20",
+		"-pix_fmt",
+		"yuv420p",
+		"-max_interleave_delta",
+		"0",
+	];
+	for name in ["long_audio.mp4", "long_audio.mkv"] {
+		let clip = sandbox.clip(name, MONO_AFTER_STEREO_OPENING, &audio);
+		assert_fails(&sandbox.run(&sandbox.job(&clip)), "not_stereo", "blocks match");
+	}
+}
+
+#[test]
+fn a_working_child_is_not_stalled_and_progress_keeps_coming() {
+	let sandbox = Sandbox::new();
+	let path = sandbox.fake_tool(
+		"ffprobe",
+		"exec perl -e 'my $end = time + 7; 1 while time < $end; exit 1'",
+	);
+	let mut job = sandbox.job(&sandbox.stereo_clip());
+	job["limits"]["stall_seconds"] = json!(2);
+	let mut child = sandbox
+		.command(&job.to_string())
+		.env("PATH", path)
+		.stdout(Stdio::piped())
+		.spawn()
+		.unwrap();
+	let mut last = Instant::now();
+	let mut longest_gap = Duration::ZERO;
+	let mut result = Value::Null;
+	for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+		longest_gap = longest_gap.max(last.elapsed());
+		last = Instant::now();
+		result = serde_json::from_str(&line.unwrap()).unwrap();
+	}
+	child.wait().unwrap();
+	assert_fails(&result, "invalid_probe_output", "ffprobe");
+	assert!(longest_gap < Duration::from_secs(5), "{longest_gap:?}");
 }
 
 #[test]
