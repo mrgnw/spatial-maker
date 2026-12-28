@@ -438,7 +438,7 @@ fn encode_spatial_video(
 	mut rx: mpsc::Receiver<(DynamicImage, DynamicImage)>,
 ) -> SpatialResult<()> {
 	use crate::output::comfort_disparity_adjustment;
-	use crate::spatial_video::{PixelFormat, Projection, SpatialMetadata, SpatialVideoWriter, VideoFormat};
+	use crate::spatial_video::{ColorTags, PixelFormat, Projection, SpatialMetadata, SpatialVideoWriter, VideoFormat};
 
 	let audio_source = metadata.has_audio.then_some(input_path.as_path());
 	let mut writer = SpatialVideoWriter::new(
@@ -450,6 +450,7 @@ fn encode_spatial_video(
 			fps: metadata.fps,
 			pixel_format: PixelFormat::Rgb8,
 			projection: Projection::Rectilinear,
+			color: ColorTags::BT709,
 		},
 		&SpatialMetadata {
 			disparity_adjustment: comfort_disparity_adjustment(max_disparity, metadata.width),

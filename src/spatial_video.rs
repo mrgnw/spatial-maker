@@ -14,6 +14,10 @@ extern "C" {
         fps: f64,
         pixel_format: i32,
         projection: i32,
+        color_primaries: i32,
+        color_transfer: i32,
+        color_matrix: i32,
+        color_full_range: bool,
         baseline_micrometers: u32,
         horizontal_fov_millidegrees: u32,
         disparity_adjustment: i32,
@@ -47,6 +51,71 @@ pub enum Projection {
     Fisheye = 3,
 }
 
+const UNSPECIFIED_COLOR_CODE: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorTags {
+    primaries: u8,
+    transfer: u8,
+    matrix: u8,
+    full_range: bool,
+}
+
+impl ColorTags {
+    pub const BT709: Self = Self {
+        primaries: 1,
+        transfer: 1,
+        matrix: 1,
+        full_range: false,
+    };
+
+    pub fn from_ffprobe_stream(stream: &serde_json::Value) -> SpatialResult<Self> {
+        let tag = |key: &str| stream[key].as_str().unwrap_or("unknown");
+        let unsupported =
+            |key: &str| SpatialError::Other(format!("MV-HEVC cannot store {key} {}", tag(key)));
+        let primaries = match tag("color_primaries") {
+            "bt709" => 1,
+            "unknown" => UNSPECIFIED_COLOR_CODE,
+            "bt470bg" => 5,
+            "smpte170m" => 6,
+            "bt2020" => 9,
+            "smpte431" => 11,
+            "smpte432" => 12,
+            _ => return Err(unsupported("color_primaries")),
+        };
+        let transfer = match tag("color_transfer") {
+            "bt709" | "smpte170m" | "bt2020-10" | "bt2020-12" => 1,
+            "unknown" => UNSPECIFIED_COLOR_CODE,
+            "smpte240m" => 7,
+            "linear" => 8,
+            "iec61966-2-1" => 13,
+            "smpte2084" => 16,
+            "smpte428" => 17,
+            "arib-std-b67" => 18,
+            _ => return Err(unsupported("color_transfer")),
+        };
+        let matrix = match tag("color_space") {
+            "bt709" => 1,
+            "unknown" => UNSPECIFIED_COLOR_CODE,
+            "bt470bg" | "smpte170m" => 6,
+            "smpte240m" => 7,
+            "bt2020nc" => 9,
+            _ => return Err(unsupported("color_space")),
+        };
+        let full_range = match tag("color_range") {
+            "pc" => true,
+            "tv" | "unknown" => false,
+            _ => return Err(unsupported("color_range")),
+        };
+        Ok(Self {
+            primaries,
+            transfer,
+            matrix,
+            full_range,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct VideoFormat {
     pub width: u32,
@@ -54,6 +123,7 @@ pub struct VideoFormat {
     pub fps: f64,
     pub pixel_format: PixelFormat,
     pub projection: Projection,
+    pub color: ColorTags,
 }
 
 pub struct SpatialMetadata {
@@ -92,6 +162,13 @@ impl SpatialVideoWriter {
                 format.width, format.height
             )));
         }
+        if format.pixel_format == PixelFormat::Rgb8
+            && (format.color.full_range || format.color.matrix != ColorTags::BT709.matrix)
+        {
+            return Err(SpatialError::Other(
+                "RGB frames are always written as video range with the BT.709 matrix".to_string(),
+            ));
+        }
         match metadata.horizontal_fov_degrees {
             Some(degrees) if !(degrees > 0.0 && degrees <= 360.0) => {
                 return Err(SpatialError::Other(format!(
@@ -117,6 +194,10 @@ impl SpatialVideoWriter {
                 format.fps,
                 format.pixel_format as i32,
                 format.projection as i32,
+                format.color.primaries as i32,
+                format.color.transfer as i32,
+                format.color.matrix as i32,
+                format.color.full_range,
                 (metadata.baseline_mm * 1000.0).round() as u32,
                 metadata
                     .horizontal_fov_degrees
