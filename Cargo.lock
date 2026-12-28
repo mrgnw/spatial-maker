@@ -3306,7 +3306,6 @@ dependencies = [
  "image",
  "jxl-oxide",
  "kamadak-exif",
- "libc",
  "libheif-rs",
  "ndarray",
  "ort",

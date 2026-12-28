@@ -1,11 +1,11 @@
 use super::events::{Failure, Progress, Reason};
-use super::process::Watch;
+use super::process::{collect, Watch};
 use super::spec::{Fullness, Job, Packing};
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::MetadataExt;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 const EYE_LIMIT: u64 = 8192;
 const HDR_TRANSFERS: [&str; 2] = ["smpte2084", "arib-std-b67"];
@@ -108,6 +108,7 @@ fn probe(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Fai
 			])
 			.arg(&job.source),
 		progress,
+		collect,
 	)?;
 	if !output.status.success() {
 		return Err(invalid("ffprobe cannot read the source"));
@@ -217,13 +218,28 @@ fn check_stereo(job: &Job, video: &Video, watch: &Watch, progress: &mut Progress
 		let seconds = video.duration * position;
 		let output = watch.output(
 			Command::new("ffmpeg")
-				.args(["-nostdin", "-v", "error", "-hwaccel", "videotoolbox"])
-				.args(["-ss", &format!("{seconds:.3}"), "-i"])
+				.args([
+					"-nostdin",
+					"-hide_banner",
+					"-nostats",
+					"-v",
+					"level+info",
+					"-hwaccel",
+					"videotoolbox",
+				])
+				.args(["-noaccurate_seek", "-ss", &format!("{seconds:.3}"), "-i"])
 				.arg(&job.source)
 				.args(["-map", &format!("0:{}", video.stream), "-frames:v", "1"])
-				.args(["-vf", &format!("scale={width}:{height}:flags=area,format=gray")])
-				.args(["-f", "rawvideo", "pipe:1"]),
+				.args([
+					"-vf",
+					&format!(
+						"showinfo=checksum=0,select='gte(t,0)',scale={width}:{height}:flags=area,format=gray"
+					),
+				])
+				.args(["-f", "rawvideo", "pipe:1"])
+				.stderr(Stdio::piped()),
 			progress,
+			collect,
 		)?;
 		if !output.status.success() {
 			return Err(Failure::new(

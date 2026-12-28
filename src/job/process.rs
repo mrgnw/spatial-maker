@@ -1,10 +1,9 @@
 use super::events::{Failure, Progress, Reason};
 use signal_hook::consts::{SIGCONT, SIGINT, SIGTERM};
 use signal_hook::flag;
-use std::io::Read;
-use std::mem::MaybeUninit;
-use std::process::{Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io::{self, BufRead, BufReader, Read};
+use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -12,37 +11,31 @@ use std::time::{Duration, Instant};
 const TICK: Duration = Duration::from_millis(20);
 const LONGEST_COUNTED_TICK: Duration = Duration::from_millis(100);
 const STDOUT_LIMIT: u64 = 16 * 1024 * 1024;
-const WORK_WINDOW: Duration = Duration::from_millis(500);
-const CPU_ADVANCE_MACH_TICKS: u64 = 24_000;
-
-#[derive(Default)]
-struct Work {
-	cpu: u64,
-	read: u64,
-}
-
-fn work_done(pid: u32) -> Option<Work> {
-	let mut usage = MaybeUninit::<libc::rusage_info_v4>::zeroed();
-	let pid = libc::c_int::try_from(pid).expect("a process id fits a c_int");
-	let code = unsafe { libc::proc_pid_rusage(pid, libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast()) };
-	(code == 0).then(|| {
-		let usage = unsafe { usage.assume_init() };
-		Work {
-			cpu: usage.ri_user_time + usage.ri_system_time,
-			read: usage.ri_diskio_bytesread,
-		}
-	})
-}
-
 pub struct Watch {
 	cancelled: Arc<AtomicBool>,
 	resumed: Arc<AtomicBool>,
 	stall_limit: Duration,
 }
 
-pub struct Output {
+pub struct Output<T> {
 	pub status: ExitStatus,
-	pub stdout: Vec<u8>,
+	pub stdout: T,
+}
+
+pub fn collect(pipe: ChildStdout, _advanced: &AtomicU64) -> io::Result<Vec<u8>> {
+	let mut bytes = Vec::new();
+	pipe.take(STDOUT_LIMIT).read_to_end(&mut bytes).map(|_| bytes)
+}
+
+fn count_frames(pipe: ChildStderr, advanced: &AtomicU64) {
+	for line in BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
+		let line = String::from_utf8_lossy(&line);
+		if line.contains("Parsed_showinfo") && line.contains(" n:") {
+			advanced.fetch_add(1, Ordering::SeqCst);
+		} else if !line.contains("[info]") {
+			eprintln!("{line}");
+		}
+	}
 }
 
 impl Watch {
@@ -75,7 +68,12 @@ impl Watch {
 		Ok(())
 	}
 
-	pub fn output(&self, command: &mut Command, progress: &mut Progress) -> Result<Output, Failure> {
+	pub fn output<T: Send + 'static>(
+		&self,
+		command: &mut Command,
+		progress: &mut Progress,
+		read: impl FnOnce(ChildStdout, &AtomicU64) -> io::Result<T> + Send + 'static,
+	) -> Result<Output<T>, Failure> {
 		self.check_cancelled()?;
 		let tool = command.get_program().to_string_lossy().into_owned();
 		let mut child = command
@@ -84,15 +82,17 @@ impl Watch {
 			.spawn()
 			.map_err(|error| Failure::new(Reason::ToolUnavailable, format!("{tool}: {error}")))?;
 		let pipe = child.stdout.take().expect("stdout is piped");
-		let reader = thread::spawn(move || {
-			let mut bytes = Vec::new();
-			pipe.take(STDOUT_LIMIT).read_to_end(&mut bytes).map(|_| bytes)
-		});
+		let advanced = Arc::new(AtomicU64::new(0));
+		let counter = Arc::clone(&advanced);
+		let reader = thread::spawn(move || read(pipe, &counter));
+		if let Some(pipe) = child.stderr.take() {
+			let counter = Arc::clone(&advanced);
+			thread::spawn(move || count_frames(pipe, &counter));
+		}
 
 		let mut idle = Duration::ZERO;
 		let mut ticked = Instant::now();
-		let mut window = Duration::ZERO;
-		let mut seen = Work::default();
+		let mut seen = 0;
 		let outcome = loop {
 			match child.try_wait() {
 				Ok(Some(status)) => break Ok(status),
@@ -103,22 +103,16 @@ impl Watch {
 				break Err(cancelled);
 			}
 			thread::sleep(TICK);
-			let tick = ticked.elapsed().min(LONGEST_COUNTED_TICK);
-			idle += tick;
-			window += tick;
+			idle += ticked.elapsed().min(LONGEST_COUNTED_TICK);
 			ticked = Instant::now();
 			if self.resumed.swap(false, Ordering::SeqCst) {
 				idle = Duration::ZERO;
 			}
-			if window >= WORK_WINDOW {
-				window = Duration::ZERO;
-				if let Some(work) = work_done(child.id()) {
-					if work.read > seen.read || work.cpu >= seen.cpu + CPU_ADVANCE_MACH_TICKS {
-						idle = Duration::ZERO;
-						progress.heartbeat();
-					}
-					seen = work;
-				}
+			let counted = advanced.load(Ordering::SeqCst);
+			if counted != seen {
+				seen = counted;
+				idle = Duration::ZERO;
+				progress.heartbeat();
 			}
 			if idle >= self.stall_limit {
 				let seconds = self.stall_limit.as_secs();

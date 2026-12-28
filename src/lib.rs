@@ -3,7 +3,6 @@ pub mod depth_filter;
 pub mod depth_refine;
 pub mod error;
 pub mod image_loader;
-#[cfg(target_os = "macos")]
 pub mod job;
 pub mod model;
 pub mod output;
