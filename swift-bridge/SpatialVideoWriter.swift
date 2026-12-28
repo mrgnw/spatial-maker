@@ -72,8 +72,9 @@ final class SpatialVideoWriter {
 			CMTaggedBuffer(tags: [.stereoView(.rightEye), .videoLayerID(1)], pixelBuffer: rightBuffer),
 		]
 		if lastTime == nil {
-			writer.startSession(atSourceTime: time)
-			audio?.start()
+			let audioStart = audio?.read()
+			writer.startSession(atSourceTime: audioStart.map { min($0, time) } ?? time)
+			audio?.feed()
 		}
 		try waitUntilReady()
 		guard adaptor.appendTaggedBuffers(tagged, withPresentationTime: time) else {
@@ -244,6 +245,7 @@ final class AudioPassthrough {
 	let input: AVAssetWriterInput
 	let queue = DispatchQueue(label: "spatial-maker.audio")
 	let done = DispatchGroup()
+	var pending: CMSampleBuffer?
 
 	init(sourceURL: URL, writer: AVAssetWriter) throws {
 		let asset = AVURLAsset(url: sourceURL)
@@ -261,6 +263,9 @@ final class AudioPassthrough {
 		])
 		guard reader.canAdd(output) else { throw WriterError.setup("cannot read audio track") }
 		reader.add(output)
+		if let audible = track.segments.first(where: { !$0.isEmpty }) {
+			reader.timeRange = CMTimeRange(start: audible.timeMapping.target.start, duration: .positiveInfinity)
+		}
 		input = AVAssetWriterInput(mediaType: .audio, outputSettings: [
 			AVFormatIDKey: kAudioFormatMPEG4AAC,
 			AVSampleRateKey: 48000,
@@ -272,20 +277,27 @@ final class AudioPassthrough {
 		writer.add(input)
 	}
 
-	func start() {
-		guard reader.startReading() else {
+	func read() -> CMTime? {
+		guard reader.startReading() else { return nil }
+		pending = output.copyNextSampleBuffer()
+		return pending.map(CMSampleBufferGetOutputPresentationTimeStamp)
+	}
+
+	func feed() {
+		guard pending != nil else {
 			input.markAsFinished()
 			return
 		}
 		done.enter()
 		input.requestMediaDataWhenReady(on: queue) { [self] in
 			while input.isReadyForMoreMediaData {
-				guard let sample = output.copyNextSampleBuffer(), input.append(sample) else {
+				guard let sample = pending, input.append(sample) else {
 					input.markAsFinished()
 					reader.cancelReading()
 					done.leave()
 					return
 				}
+				pending = output.copyNextSampleBuffer()
 			}
 		}
 	}
