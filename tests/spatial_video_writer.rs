@@ -823,6 +823,63 @@ fn audio_keeps_its_offset_from_the_video_and_its_length() {
 }
 
 #[test]
+fn an_end_time_sets_the_last_frame_and_keeps_the_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("tone.m4a");
+    run(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=r=48000:d=1.5",
+            audio.to_str().unwrap(),
+        ],
+    );
+    let path = output_path(&dir, "end.mov");
+    let eye = to_bytes(&eye_samples(200, 401, 602), PixelFormat::Nv12);
+    let mut writer = SpatialVideoWriter::new(
+        &path,
+        Some(&audio),
+        &format(PixelFormat::Nv12),
+        &SpatialMetadata::default(),
+    )
+    .unwrap();
+    for index in 0..15 {
+        writer.append_raw(&eye, &eye, at(index)).unwrap();
+    }
+    writer.finish_at(at(30)).unwrap();
+
+    let seconds = |selector: &str| -> f64 {
+        let args = [
+            "-v",
+            "error",
+            "-select_streams",
+            selector,
+            "-show_entries",
+            "stream=duration",
+        ];
+        let probed = run(
+            "ffprobe",
+            &[&args[..], &["-of", "default=nw=1:nk=1", path.to_str().unwrap()]].concat(),
+        );
+        String::from_utf8(probed).unwrap().trim().parse().unwrap()
+    };
+    assert!(
+        (seconds("v:0") - 1.0).abs() <= 0.001,
+        "video lasts {} s",
+        seconds("v:0")
+    );
+    assert!(
+        (seconds("a:0") - 1.5).abs() <= 0.05,
+        "audio lasts {} s",
+        seconds("a:0")
+    );
+}
+
+#[test]
 fn a_time_that_does_not_advance_is_rejected() {
 	let dir = tempfile::tempdir().unwrap();
 	let path = dir.path().join("repeat.mov");

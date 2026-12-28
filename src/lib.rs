@@ -7,6 +7,8 @@ pub mod eyes;
 pub mod image_loader;
 pub mod job;
 pub mod model;
+#[cfg(all(target_os = "macos", feature = "coreml"))]
+mod mov_end;
 pub mod output;
 pub mod fov;
 mod stall;

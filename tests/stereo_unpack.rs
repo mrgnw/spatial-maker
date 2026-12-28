@@ -6,7 +6,7 @@ use spatial_maker::job::{EyeOrder, Fullness, Packing};
 use spatial_maker::spatial_video::{
 	ColorTags, PixelFormat, Projection, SpatialMetadata, SpatialVideoWriter, VideoFormat,
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
@@ -83,7 +83,10 @@ async fn unpack(
 		let [left, right] = splitter.split(&frame.data);
 		writer.append_raw(&left, &right, frame.time).unwrap();
 	}
-	writer.finish().unwrap();
+	match decoder.end() {
+		Some(end) => writer.finish_at(end).unwrap(),
+		None => writer.finish().unwrap(),
+	}
 	(width, height)
 }
 
@@ -124,6 +127,8 @@ fn assert_same_times(source: &Path, output: &Path, name: &str) {
 	let worst = written.iter().zip(&expected).map(|(w, e)| (w - e - offset).abs()).fold(0.0, f64::max);
 	println!("{name}: {} frames, worst time error {:.6} ms", written.len(), worst * 1000.0);
 	assert!(worst <= 0.001, "{name}: a frame time is off by {worst} s");
+	let error = video_length(output) - video_length(source);
+	assert!(error.abs() <= 0.001, "{name}: the video ends {error} s off");
 }
 
 #[tokio::test]
@@ -142,5 +147,45 @@ async fn unpacked_fixtures_keep_frame_times_and_eyes() {
 			let halves = source_halves(&source, packing, width, height);
 			assert_eq!(assignment(&output, &halves, width, height), expected, "{name}");
 		}
+	}
+}
+
+fn ffmpeg(args: &[&str], output: &Path) {
+	run(Command::new("ffmpeg").args(["-v", "error", "-y"]).args(args).arg(output));
+}
+
+fn video_length(path: &Path) -> f64 {
+	let mut command = Command::new("ffprobe");
+	command
+		.args(["-v", "error", "-select_streams", "V:0", "-show_entries", "stream=duration"])
+		.args(["-of", "default=nw=1:nk=1"])
+		.arg(path);
+	String::from_utf8(run(&mut command)).unwrap().trim().parse().unwrap()
+}
+
+fn clip_ending_on(dir: &Path, name: &str, b_frames: &str, last_ticks: u32) -> PathBuf {
+	let even = dir.join(format!("{name}-even.mp4"));
+	let source = "testsrc2=s=320x180:r=30:d=0.5";
+	let args = ["-f", "lavfi", "-i", source, "-c:v", "libx264", "-bf", b_frames, "-pix_fmt", "yuv420p"];
+	ffmpeg(&[&args[..], &["-video_track_timescale", "90000"]].concat(), &even);
+	let path = dir.join(format!("{name}.mp4"));
+	let filter = format!("setts=pts=PTS:dts=DTS:duration='if(eq(N,14),{last_ticks},DURATION)'");
+	ffmpeg(&["-i", even.to_str().unwrap(), "-c", "copy", "-bsf:v", &filter], &path);
+	path
+}
+
+#[tokio::test]
+async fn the_last_frame_keeps_its_source_duration() {
+	let dir = tempfile::tempdir().unwrap();
+	for (name, b_frames, last_ticks) in [("long", "0", 90000), ("short", "0", 900), ("reordered", "2", 90000)]
+	{
+		let source = clip_ending_on(dir.path(), name, b_frames, last_ticks);
+		let length = video_length(&source);
+		let made = 14.0 / 30.0 + f64::from(last_ticks) / 90000.0;
+		assert!((length - made).abs() < 0.001, "{name}: the clip lasts {length}");
+
+		let output = dir.path().join(format!("{name}.mov"));
+		unpack(&source, &output, Packing::SideBySide, Fullness::Full, EyeOrder::LeftFirst).await;
+		assert_same_times(&source, &output, name);
 	}
 }
