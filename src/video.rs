@@ -437,6 +437,7 @@ fn encode_spatial_video(
 	max_disparity: u32,
 	mut rx: mpsc::Receiver<(DynamicImage, DynamicImage)>,
 ) -> SpatialResult<()> {
+	use crate::decode::FrameTime;
 	use crate::output::comfort_disparity_adjustment;
 	use crate::spatial_video::{ColorTags, PixelFormat, Projection, SpatialMetadata, SpatialVideoWriter, VideoFormat};
 
@@ -447,7 +448,6 @@ fn encode_spatial_video(
 		&VideoFormat {
 			width: metadata.width,
 			height: metadata.height,
-			fps: metadata.fps,
 			pixel_format: PixelFormat::Rgb8,
 			projection: Projection::Rectilinear,
 			color: ColorTags::BT709,
@@ -457,8 +457,15 @@ fn encode_spatial_video(
 			..SpatialMetadata::default()
 		},
 	)?;
+	let mut index = 0u32;
 	while let Some((left, right)) = rx.blocking_recv() {
-		writer.append(&left, &right)?;
+		let time = FrameTime {
+			pts: (f64::from(index) * 90000.0 / metadata.fps).round() as i64,
+			timebase_num: 1,
+			timebase_den: 90000,
+		};
+		writer.append(&left, &right, time)?;
+		index += 1;
 	}
 	writer.finish()
 }
