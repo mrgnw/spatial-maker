@@ -3,9 +3,10 @@ use super::process::{collect, Watch};
 use super::spec::{Fullness, Job, Packing};
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
-use std::io::ErrorKind;
+use std::io::{self, BufRead, BufReader, ErrorKind};
 use std::os::unix::fs::MetadataExt;
-use std::process::{Command, Stdio};
+use std::process::{ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const EYE_LIMIT: u64 = 8192;
 const HDR_TRANSFERS: [&str; 2] = ["smpte2084", "arib-std-b67"];
@@ -157,20 +158,59 @@ fn probe(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Fai
 	}
 	check_eye_size(job, width, height)?;
 
-	let duration = stream_seconds(stream)
-		.or_else(|| clock_seconds(&probe["format"]["duration"]))
-		.unwrap_or(0.0);
+	let container = probe["format"]["format_name"].as_str().unwrap_or_default();
+	let duration = match declared_seconds(container, stream) {
+		Some(seconds) => seconds,
+		None => {
+			let start = clock_seconds(&probe["format"]["start_time"]).unwrap_or(0.0);
+			last_packet_end(job, index, watch, progress)? - start
+		}
+	};
 	Ok(Video {
 		stream: index,
 		duration,
 	})
 }
 
-fn stream_seconds(stream: &Value) -> Option<f64> {
-	[&stream["duration"], &stream["tags"]["DURATION"]]
-		.into_iter()
-		.filter_map(clock_seconds)
-		.reduce(f64::min)
+fn declared_seconds(container: &str, stream: &Value) -> Option<f64> {
+	let declared = if container.starts_with("mov,") {
+		&stream["duration"]
+	} else {
+		&stream["tags"]["DURATION"]
+	};
+	clock_seconds(declared)
+}
+
+fn last_packet_end(job: &Job, stream: u64, watch: &Watch, progress: &mut Progress) -> Result<f64, Failure> {
+	let invalid = |detail: &str| Failure::new(Reason::InvalidProbeOutput, detail);
+	let output = watch.output(
+		Command::new("ffprobe")
+			.args(["-v", "error", "-select_streams", &stream.to_string()])
+			.args(["-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0"])
+			.arg(&job.source),
+		progress,
+		latest_end,
+	)?;
+	if !output.status.success() {
+		return Err(invalid("ffprobe cannot read the video packets"));
+	}
+	output
+		.stdout
+		.ok_or_else(|| invalid("video packets have no times"))
+}
+
+fn latest_end(pipe: ChildStdout, advanced: &AtomicU64) -> io::Result<Option<f64>> {
+	let mut latest: Option<f64> = None;
+	for line in BufReader::new(pipe).lines() {
+		let line = line?;
+		advanced.fetch_add(1, Ordering::SeqCst);
+		let mut fields = line.split(',').map(str::parse::<f64>);
+		if let Some(Ok(time)) = fields.next() {
+			let end = time + fields.next().and_then(Result::ok).unwrap_or(0.0);
+			latest = Some(latest.map_or(end, |latest| latest.max(end)));
+		}
+	}
+	Ok(latest)
 }
 
 fn clock_seconds(value: &Value) -> Option<f64> {
