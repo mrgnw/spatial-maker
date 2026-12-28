@@ -1,4 +1,5 @@
 use super::events::{Failure, Progress, Reason};
+use crate::stall::{StallClock, TICK};
 use signal_hook::consts::{SIGCONT, SIGINT, SIGTERM};
 use signal_hook::flag;
 use std::io::{self, BufRead, BufReader, Read};
@@ -6,10 +7,8 @@ use std::process::{ChildStderr, ChildStdout, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-const TICK: Duration = Duration::from_millis(20);
-const LONGEST_COUNTED_TICK: Duration = Duration::from_millis(100);
 const STDOUT_LIMIT: u64 = 16 * 1024 * 1024;
 pub struct Watch {
 	cancelled: Arc<AtomicBool>,
@@ -90,8 +89,7 @@ impl Watch {
 			thread::spawn(move || count_frames(pipe, &counter));
 		}
 
-		let mut idle = Duration::ZERO;
-		let mut ticked = Instant::now();
+		let mut clock = StallClock::start();
 		let mut seen = 0;
 		let outcome = loop {
 			match child.try_wait() {
@@ -103,18 +101,14 @@ impl Watch {
 				break Err(cancelled);
 			}
 			thread::sleep(TICK);
-			idle += ticked.elapsed().min(LONGEST_COUNTED_TICK);
-			ticked = Instant::now();
-			if self.resumed.swap(false, Ordering::SeqCst) {
-				idle = Duration::ZERO;
-			}
+			clock.tick(&self.resumed);
 			let counted = advanced.load(Ordering::SeqCst);
 			if counted != seen {
 				seen = counted;
-				idle = Duration::ZERO;
+				clock.restart();
 				progress.heartbeat();
 			}
-			if idle >= self.stall_limit {
+			if clock.idle() >= self.stall_limit {
 				let seconds = self.stall_limit.as_secs();
 				break Err(Failure::new(
 					Reason::Stalled,
