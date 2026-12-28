@@ -177,8 +177,8 @@ fn clip_ending_on(dir: &Path, name: &str, b_frames: &str, last_ticks: u32) -> Pa
 #[tokio::test]
 async fn the_last_frame_keeps_its_source_duration() {
 	let dir = tempfile::tempdir().unwrap();
-	for (name, b_frames, last_ticks) in [("long", "0", 90000), ("short", "0", 900), ("reordered", "2", 90000)]
-	{
+	let cases = [("long", "0", 90000), ("short", "0", 900), ("b_long", "2", 90000), ("b_short", "2", 900)];
+	for (name, b_frames, last_ticks) in cases {
 		let source = clip_ending_on(dir.path(), name, b_frames, last_ticks);
 		let length = video_length(&source);
 		let made = 14.0 / 30.0 + f64::from(last_ticks) / 90000.0;
@@ -187,5 +187,27 @@ async fn the_last_frame_keeps_its_source_duration() {
 		let output = dir.path().join(format!("{name}.mov"));
 		unpack(&source, &output, Packing::SideBySide, Fullness::Full, EyeOrder::LeftFirst).await;
 		assert_same_times(&source, &output, name);
+		assert!(has_b_frames(&output), "{name}: the test needs a reordered output");
+		let last = last_frame_duration(&output);
+		let expected = f64::from(last_ticks) / 90000.0;
+		assert!((last - expected).abs() <= 0.001, "{name}: the last presented frame lasts {last} s");
 	}
+}
+
+fn has_b_frames(path: &Path) -> bool {
+	let mut command = Command::new("ffprobe");
+	command
+		.args(["-v", "error", "-select_streams", "V:0", "-show_entries", "stream=has_b_frames"])
+		.args(["-of", "default=nw=1:nk=1"])
+		.arg(path);
+	String::from_utf8(run(&mut command)).unwrap().trim() != "0"
+}
+
+fn last_frame_duration(path: &Path) -> f64 {
+	let mut command = Command::new("ffprobe");
+	command
+		.args(["-v", "error", "-select_streams", "V:0", "-show_entries", "frame=duration_time"])
+		.args(["-of", "default=nw=1:nk=1"])
+		.arg(path);
+	String::from_utf8(run(&mut command)).unwrap().split_whitespace().last().unwrap().parse().unwrap()
 }
