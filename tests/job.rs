@@ -356,6 +356,32 @@ fn samples_stay_inside_a_video_shorter_than_its_audio() {
 }
 
 #[test]
+fn without_a_video_duration_the_end_comes_from_the_video_packets() {
+	let sandbox = Sandbox::new();
+	let audio = [
+		"-f",
+		"lavfi",
+		"-i",
+		"sine=d=20",
+		"-pix_fmt",
+		"yuv420p",
+		"-max_interleave_delta",
+		"0",
+	];
+	let clip = sandbox.clip("untagged.mkv", MONO_AFTER_STEREO_OPENING, &audio);
+	let mut bytes = fs::read(&clip).unwrap();
+	let tags: Vec<usize> = (0..bytes.len() - 8)
+		.filter(|&at| &bytes[at..at + 8] == b"DURATION")
+		.collect();
+	assert!(!tags.is_empty());
+	for at in tags {
+		bytes[at] = b'X';
+	}
+	fs::write(&clip, bytes).unwrap();
+	assert_fails(&sandbox.run(&sandbox.job(&clip)), "not_stereo", "blocks match");
+}
+
+#[test]
 fn a_busy_child_that_advances_nothing_stalls_the_job() {
 	let sandbox = Sandbox::new();
 	let path = sandbox.fake_tool(
