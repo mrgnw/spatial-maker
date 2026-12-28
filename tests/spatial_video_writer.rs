@@ -1,7 +1,9 @@
 #![cfg(all(target_os = "macos", feature = "coreml"))]
 
 use serde_json::Value;
-use spatial_maker::spatial_video::{PixelFormat, SpatialMetadata, SpatialVideoWriter, VideoFormat};
+use spatial_maker::spatial_video::{
+    PixelFormat, Projection, SpatialMetadata, SpatialVideoWriter, VideoFormat,
+};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -48,6 +50,7 @@ fn format(pixel_format: PixelFormat) -> VideoFormat {
         height: HEIGHT,
         fps: 30.0,
         pixel_format,
+        projection: Projection::Rectilinear,
     }
 }
 
@@ -107,10 +110,13 @@ fn mean_error(a: &[f64], b: &[f64]) -> f64 {
 }
 
 fn write_yuv(path: &Path, format: &VideoFormat) -> [Vec<u8>; 2] {
+    write_yuv_with(path, format, &SpatialMetadata::default())
+}
+
+fn write_yuv_with(path: &Path, format: &VideoFormat, metadata: &SpatialMetadata) -> [Vec<u8>; 2] {
     let eyes = [eye_samples(200, 401, 602), eye_samples(501, 602, 401)]
         .map(|samples| to_bytes(&samples, format.pixel_format));
-    let mut writer =
-        SpatialVideoWriter::new(path, None, format, &SpatialMetadata::default()).unwrap();
+    let mut writer = SpatialVideoWriter::new(path, None, format, metadata).unwrap();
     for _ in 0..FRAMES {
         writer.append_raw(&eyes[0], &eyes[1]).unwrap();
     }
@@ -178,4 +184,99 @@ fn odd_eye_size_is_rejected_for_yuv() {
         &SpatialMetadata::default(),
     );
     assert!(result.is_err());
+}
+
+fn side_data<'a>(stream: &'a Value, kind: &str) -> &'a Value {
+    stream["side_data_list"]
+        .as_array()
+        .and_then(|list| list.iter().find(|entry| entry["side_data_type"] == kind))
+        .unwrap_or_else(|| panic!("no {kind} side data: {stream}"))
+}
+
+fn with_fov(horizontal_fov_degrees: Option<f64>) -> SpatialMetadata {
+    SpatialMetadata {
+        horizontal_fov_degrees,
+        ..SpatialMetadata::default()
+    }
+}
+
+#[test]
+fn projection_and_field_of_view_come_from_the_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    for (projection, fov, probed_kind, probed_fov) in [
+        (
+            Projection::Rectilinear,
+            Some(71.5),
+            "rectilinear",
+            "71500/1000",
+        ),
+        (
+            Projection::HalfEquirectangular,
+            Some(180.0),
+            "half equirectangular",
+            "180000/1000",
+        ),
+        (
+            Projection::Equirectangular,
+            Some(360.0),
+            "equirectangular",
+            "360000/1000",
+        ),
+        (Projection::Fisheye, Some(190.0), "fisheye", "190000/1000"),
+    ] {
+        let path = output_path(&dir, &format!("{projection:?}.mov"));
+        let format = VideoFormat {
+            projection,
+            ..format(PixelFormat::P010)
+        };
+        write_yuv_with(&path, &format, &with_fov(fov));
+        let stream = probe(&path);
+        assert_two_views(&stream);
+        assert_eq!(
+            side_data(&stream, "Spherical Mapping")["projection"],
+            probed_kind
+        );
+        assert_eq!(
+            side_data(&stream, "Stereo 3D")["horizontal_field_of_view"],
+            probed_fov
+        );
+    }
+}
+
+#[test]
+fn unknown_field_of_view_is_left_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = output_path(&dir, "no-fov.mov");
+    let format = VideoFormat {
+        projection: Projection::HalfEquirectangular,
+        ..format(PixelFormat::P010)
+    };
+    write_yuv_with(&path, &format, &with_fov(None));
+    let stream = probe(&path);
+    assert_eq!(
+        side_data(&stream, "Spherical Mapping")["projection"],
+        "half equirectangular"
+    );
+    assert_eq!(
+        side_data(&stream, "Stereo 3D")["horizontal_field_of_view"],
+        "0/1"
+    );
+}
+
+#[test]
+fn unusable_field_of_view_is_rejected() {
+    let dir = tempfile::tempdir().unwrap();
+    for (projection, fov) in [
+        (Projection::Fisheye, None),
+        (Projection::Rectilinear, Some(0.0)),
+        (Projection::Equirectangular, Some(361.0)),
+        (Projection::Rectilinear, Some(f64::NAN)),
+    ] {
+        let format = VideoFormat {
+            projection,
+            ..format(PixelFormat::Nv12)
+        };
+        let path = output_path(&dir, "bad-fov.mov");
+        assert!(SpatialVideoWriter::new(&path, None, &format, &with_fov(fov)).is_err());
+    }
 }

@@ -13,6 +13,7 @@ extern "C" {
         height: i32,
         fps: f64,
         pixel_format: i32,
+        projection: i32,
         baseline_micrometers: u32,
         horizontal_fov_millidegrees: u32,
         disparity_adjustment: i32,
@@ -38,17 +39,26 @@ impl PixelFormat {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Projection {
+    Rectilinear = 0,
+    HalfEquirectangular = 1,
+    Equirectangular = 2,
+    Fisheye = 3,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct VideoFormat {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
     pub pixel_format: PixelFormat,
+    pub projection: Projection,
 }
 
 pub struct SpatialMetadata {
     pub baseline_mm: f64,
-    pub horizontal_fov_degrees: f64,
+    pub horizontal_fov_degrees: Option<f64>,
     pub disparity_adjustment: f64,
 }
 
@@ -56,7 +66,7 @@ impl Default for SpatialMetadata {
     fn default() -> Self {
         Self {
             baseline_mm: 65.0,
-            horizontal_fov_degrees: DEFAULT_HORIZONTAL_FOV_DEGREES,
+            horizontal_fov_degrees: Some(DEFAULT_HORIZONTAL_FOV_DEGREES),
             disparity_adjustment: 0.0,
         }
     }
@@ -82,6 +92,19 @@ impl SpatialVideoWriter {
                 format.width, format.height
             )));
         }
+        match metadata.horizontal_fov_degrees {
+            Some(degrees) if !(degrees > 0.0 && degrees <= 360.0) => {
+                return Err(SpatialError::Other(format!(
+                    "Horizontal field of view must be above 0 and at most 360 degrees, got {degrees}"
+                )));
+            }
+            None if format.projection == Projection::Fisheye => {
+                return Err(SpatialError::Other(
+                    "Fisheye video needs a horizontal field of view".to_string(),
+                ));
+            }
+            _ => {}
+        }
         assert!((-1.0..=1.0).contains(&metadata.disparity_adjustment));
         let output = path_to_cstring(output_path)?;
         let audio = audio_source.map(path_to_cstring).transpose()?;
@@ -93,8 +116,11 @@ impl SpatialVideoWriter {
                 format.height as i32,
                 format.fps,
                 format.pixel_format as i32,
+                format.projection as i32,
                 (metadata.baseline_mm * 1000.0).round() as u32,
-                (metadata.horizontal_fov_degrees * 1000.0).round() as u32,
+                metadata
+                    .horizontal_fov_degrees
+                    .map_or(0, |degrees| (degrees * 1000.0).round() as u32),
                 (metadata.disparity_adjustment * 10000.0).round() as i32,
             )
         };
