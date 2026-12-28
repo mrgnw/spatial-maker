@@ -27,7 +27,7 @@ struct Video {
 pub fn check(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<(), Failure> {
 	check_paths(job)?;
 	std::env::set_var("TMPDIR", &job.work_dir);
-	let video = probe(job, watch)?;
+	let video = probe(job, watch, progress)?;
 	progress.advance(25.0);
 	check_stereo(job, &video, watch, progress)
 }
@@ -92,7 +92,7 @@ fn check_writable(job: &Job) -> Result<(), Failure> {
 		})
 }
 
-fn probe(job: &Job, watch: &Watch) -> Result<Video, Failure> {
+fn probe(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Failure> {
 	let invalid = |detail: &str| Failure::new(Reason::InvalidProbeOutput, detail);
 	let output = watch.output(
 		Command::new("ffprobe")
@@ -106,6 +106,7 @@ fn probe(job: &Job, watch: &Watch) -> Result<Video, Failure> {
 				"json",
 			])
 			.arg(&job.source),
+		progress,
 	)?;
 	if !output.status.success() {
 		return Err(invalid("ffprobe cannot read the source"));
@@ -205,6 +206,7 @@ fn check_stereo(job: &Job, video: &Video, watch: &Watch, progress: &mut Progress
 				.args(["-map", &format!("0:{}", video.stream), "-frames:v", "1"])
 				.args(["-vf", &format!("scale={width}:{height}:flags=area,format=gray")])
 				.args(["-f", "rawvideo", "pipe:1"]),
+			progress,
 		)?;
 		if !output.status.success() {
 			return Err(Failure::new(
