@@ -1,15 +1,15 @@
 use crate::error::SpatialError;
 use std::fmt;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
 use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-const STALL_TICK: Duration = Duration::from_secs(1);
+const STALL_TICK: Duration = Duration::from_millis(250);
 const MAX_DIMENSION: u64 = 16384;
 const QUEUED_TIMES: usize = 256;
 const STDERR_LINE_BYTES: u64 = 4096;
@@ -92,9 +92,12 @@ struct Source {
 	width: u32,
 	height: u32,
 	format: YuvFormat,
+	declared_frames: Option<u64>,
 }
 
 pub struct YuvDecoder {
+	input: PathBuf,
+	declared_frames: Option<u64>,
 	width: u32,
 	height: u32,
 	format: YuvFormat,
@@ -109,15 +112,28 @@ pub struct YuvDecoder {
 
 impl YuvDecoder {
 	pub async fn open(input: &Path, stall: Duration) -> Result<Self, DecodeError> {
-		let Source { width, height, format } = probe(input, stall).await?;
+		let source = probe(input, stall).await?;
+		let Source { width, height, format, .. } = source;
 
-		let mut child = Command::new("ffmpeg")
+		let mut command = Command::new("ffmpeg");
+		command
 			.args(["-v", "error", "-nostats", "-xerror", "-copyts", "-i"])
 			.arg(input)
 			.args(["-map", "0:V:0", "-vf", &format!("scale={width}:{height}")])
 			.args(["-fps_mode", "passthrough", "-enc_time_base:v", "filter"])
 			.args(["-stats_enc_pre:v", "pipe:2", "-stats_enc_pre_fmt:v", "pts {pts} {tb}"])
-			.args(["-pix_fmt", format.pix_fmt(), "-f", "rawvideo", "pipe:1"])
+			.args(["-pix_fmt", format.pix_fmt(), "-f", "rawvideo", "pipe:1"]);
+		Self::spawn(command, input, source, stall)
+	}
+
+	fn spawn(
+		mut command: Command,
+		input: &Path,
+		source: Source,
+		stall: Duration,
+	) -> Result<Self, DecodeError> {
+		let Source { width, height, format, declared_frames } = source;
+		let mut child = command
 			.stdin(Stdio::null())
 			.stdout(Stdio::piped())
 			.stderr(Stdio::piped())
@@ -130,7 +146,20 @@ impl YuvDecoder {
 		let (sender, times) = mpsc::channel(QUEUED_TIMES);
 		let errors = tokio::spawn(read_stderr(stderr, sender));
 
-		Ok(Self { width, height, format, stall, child, stdout, times, errors, frames: 0, ended: false })
+		Ok(Self {
+			input: input.to_path_buf(),
+			declared_frames,
+			width,
+			height,
+			format,
+			stall,
+			child,
+			stdout,
+			times,
+			errors,
+			frames: 0,
+			ended: false,
+		})
 	}
 
 	pub fn width(&self) -> u32 {
@@ -150,16 +179,9 @@ impl YuvDecoder {
 		self.ended = true;
 
 		let mut data = vec![0; self.format.frame_bytes(self.width, self.height)];
-		let mut filled = 0;
-		while filled < data.len() {
-			let read = before_stall(self.stall, self.stdout.read(&mut data[filled..]))
-				.await?
-				.map_err(|e| DecodeError::Media(format!("cannot read frames: {e}")))?;
-			if read == 0 {
-				break;
-			}
-			filled += read;
-		}
+		let filled = before_stall(self.stall, read_full(&mut self.stdout, &mut data))
+			.await?
+			.map_err(|e| DecodeError::Media(format!("cannot read frames: {e}")))?;
 
 		if filled < data.len() {
 			self.finish().await?;
@@ -198,16 +220,69 @@ impl YuvDecoder {
 		if self.frames == 0 {
 			return Err(DecodeError::Media("no frames".to_string()));
 		}
+		self.check_complete().await
+	}
+
+	async fn check_complete(&self) -> Result<(), DecodeError> {
+		let Some(declared) = self.declared_frames.filter(|&declared| self.frames < declared) else {
+			return Ok(());
+		};
+		let present = count_packets(&self.input, self.stall).await?;
+		if present < declared {
+			return Err(DecodeError::Media(format!(
+				"short stream: the file holds {present} of {declared} declared frames"
+			)));
+		}
 		Ok(())
 	}
 }
 
+async fn read_full(stdout: &mut ChildStdout, data: &mut [u8]) -> std::io::Result<usize> {
+	let mut filled = 0;
+	while filled < data.len() {
+		match stdout.read(&mut data[filled..]).await? {
+			0 => break,
+			read => filled += read,
+		}
+	}
+	Ok(filled)
+}
+
+async fn count_packets(input: &Path, stall: Duration) -> Result<u64, DecodeError> {
+	let mut child = Command::new("ffprobe")
+		.args(["-v", "error", "-ignore_editlist", "1", "-select_streams", "V:0"])
+		.args(["-show_entries", "packet=stream_index", "-of", "csv=p=0"])
+		.arg(input)
+		.stdin(Stdio::null())
+		.stdout(Stdio::piped())
+		.stderr(Stdio::null())
+		.kill_on_drop(true)
+		.spawn()
+		.map_err(|e| DecodeError::ToolUnavailable(format!("ffprobe: {e}")))?;
+	let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+	let read_error = |e| DecodeError::Media(format!("cannot count packets: {e}"));
+	let mut packets = 0;
+	while before_stall(stall, lines.next_line()).await?.map_err(read_error)?.is_some() {
+		packets += 1;
+	}
+	let status = before_stall(stall, child.wait()).await?.map_err(read_error)?;
+	if !status.success() {
+		return Err(DecodeError::Media(format!("cannot count packets: ffprobe {status}")));
+	}
+	Ok(packets)
+}
+
 async fn before_stall<F: Future>(stall: Duration, work: F) -> Result<F::Output, DecodeError> {
 	let mut work = std::pin::pin!(work);
-	for _ in 0..stall.as_millis().div_ceil(STALL_TICK.as_millis()) {
+	let mut running = Duration::ZERO;
+	let mut last = Instant::now();
+	while running < stall {
 		if let Ok(done) = tokio::time::timeout(STALL_TICK, &mut work).await {
 			return Ok(done);
 		}
+		let elapsed = last.elapsed();
+		last = Instant::now();
+		running = if elapsed > 2 * STALL_TICK { Duration::ZERO } else { running + elapsed };
 	}
 	Err(DecodeError::Stalled(stall))
 }
@@ -245,7 +320,8 @@ fn parse_time(line: &str) -> Option<FrameTime> {
 }
 
 async fn probe(input: &Path, stall: Duration) -> Result<Source, DecodeError> {
-	let entries = "stream=width,height,pix_fmt:stream_side_data=rotation:pixel_format";
+	let entries =
+		"stream=width,height,pix_fmt,nb_frames:stream_side_data=rotation:format=format_name:pixel_format";
 	let mut command = Command::new("ffprobe");
 	command
 		.args(["-v", "error", "-select_streams", "V:0", "-show_pixel_formats"])
@@ -286,13 +362,17 @@ async fn probe(input: &Path, stall: Duration) -> Result<Source, DecodeError> {
 		_ => return Err(DecodeError::UnsupportedVideo(format!("pixel format {pix_fmt}"))),
 	};
 
-	Ok(Source { width, height, format })
+	let mov = json["format"]["format_name"].as_str().is_some_and(|name| name.starts_with("mov,"));
+	let declared_frames = stream["nb_frames"].as_str().filter(|_| mov).and_then(|frames| frames.parse().ok());
+
+	Ok(Source { width, height, format, declared_frames })
 }
 
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::path::PathBuf;
+	use std::io::{BufRead, Write};
+	use std::os::unix::process::CommandExt;
 
 	const STALL: Duration = Duration::from_secs(60);
 	const VFR: &str = "settb=1/90000,setpts='(N+floor(N/8)+0.2*mod(N,3))/30/TB'";
@@ -415,6 +495,113 @@ mod tests {
 			}
 		};
 		assert!(matches!(error, DecodeError::Stalled(_)), "{error}");
+	}
+
+	fn assert_ffmpeg_accepts(path: &Path) {
+		let output = std::process::Command::new("ffmpeg")
+			.args(["-v", "error", "-xerror", "-i"])
+			.arg(path)
+			.args(["-f", "null", "-"])
+			.output()
+			.unwrap();
+		assert!(output.status.success() && output.stderr.is_empty(), "ffmpeg must not notice the cut");
+	}
+
+	#[tokio::test]
+	async fn mp4_cut_between_packets_is_an_error() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = clip(dir.path(), "whole.mp4", "yuv420p", &[]);
+		let args = ["-v", "error", "-select_streams", "V:0", "-show_entries", "packet=pos", "-of", "json"];
+		let json: serde_json::Value = serde_json::from_slice(&run("ffprobe", &args, &path)).unwrap();
+		let cut: usize = json["packets"][15]["pos"].as_str().unwrap().parse().unwrap();
+		std::fs::write(&path, &std::fs::read(&path).unwrap()[..cut]).unwrap();
+
+		assert_ffmpeg_accepts(&path);
+		let error = decode(&path).await.err().expect("a short stream must fail");
+		assert!(error.to_string().contains("15 of 30 declared frames"), "{error}");
+	}
+
+	#[tokio::test]
+	async fn matroska_cut_between_clusters_is_an_error() {
+		let dir = tempfile::tempdir().unwrap();
+		let source = clip(dir.path(), "whole.mp4", "yuv420p", &[]);
+		let path = dir.path().join("whole.mkv");
+		let args =
+			["-v", "error", "-i", source.to_str().unwrap(), "-c", "copy", "-cluster_time_limit", "100"];
+		run("ffmpeg", &args, &path);
+		let bytes = std::fs::read(&path).unwrap();
+		let clusters: Vec<usize> =
+			(0..bytes.len() - 4).filter(|&at| bytes[at..at + 4] == [0x1f, 0x43, 0xb6, 0x75]).collect();
+		std::fs::write(&path, &bytes[..clusters[clusters.len() / 2]]).unwrap();
+
+		let error = decode(&path).await.err().expect("a short stream must fail");
+		assert!(error.to_string().contains("ended prematurely"), "{error}");
+	}
+
+	#[tokio::test]
+	async fn edit_list_trim_is_not_a_short_stream() {
+		let dir = tempfile::tempdir().unwrap();
+		let source = clip(dir.path(), "whole.mp4", "yuv420p", &[]);
+		let path = dir.path().join("trimmed.mp4");
+		let args = ["-v", "error", "-ss", "0.5", "-i", source.to_str().unwrap(), "-c", "copy"];
+		run("ffmpeg", &args, &path);
+
+		let (_, frames) = decode(&path).await.unwrap();
+		let json = probe_json(&path, "stream=nb_frames");
+		let declared: usize = json["streams"][0]["nb_frames"].as_str().unwrap().parse().unwrap();
+		assert!(frames.len() < declared, "{} of {declared}", frames.len());
+	}
+
+	#[tokio::test]
+	async fn trickle_of_bytes_without_a_frame_is_a_stall() {
+		let mut command = Command::new("sh");
+		command.args(["-c", "while printf x; do sleep 0.2; done"]);
+		let source = Source { width: 64, height: 64, format: YuvFormat::Nv12, declared_frames: None };
+		let mut decoder =
+			YuvDecoder::spawn(command, Path::new("trickle"), source, Duration::from_secs(2)).unwrap();
+
+		let result = tokio::time::timeout(Duration::from_secs(10), decoder.next_frame())
+			.await
+			.expect("a trickle of bytes never stalled");
+		assert!(matches!(result, Err(DecodeError::Stalled(_))));
+	}
+
+	#[tokio::test]
+	async fn stopped_time_does_not_count_toward_the_stall() {
+		const CHILD: &str = "SPATIAL_MAKER_PAUSED_CHILD";
+		if std::env::var_os(CHILD).is_some() {
+			println!("waiting");
+			let mut byte = [0];
+			let read = before_stall(Duration::from_secs(3), tokio::io::stdin().read_exact(&mut byte)).await;
+			read.unwrap().unwrap();
+			return;
+		}
+
+		let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["decode::tests::stopped_time_does_not_count_toward_the_stall", "--exact", "--nocapture"])
+			.env(CHILD, "1")
+			.process_group(0)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut output = std::io::BufReader::new(child.stdout.take().unwrap()).lines();
+		assert!(output.any(|line| line.unwrap().contains("waiting")));
+
+		let group = format!("-{}", child.id());
+		let signal = |name: &str| {
+			let status = std::process::Command::new("kill").args([name, "--", &group]).status().unwrap();
+			assert!(status.success());
+		};
+		std::thread::sleep(Duration::from_millis(500));
+		signal("-STOP");
+		std::thread::sleep(Duration::from_secs(4));
+		signal("-CONT");
+		std::thread::sleep(Duration::from_millis(2500));
+		child.stdin.take().unwrap().write_all(b"x").unwrap();
+
+		output.for_each(drop);
+		assert!(child.wait().unwrap().success(), "the pause was counted as a stall");
 	}
 
 	#[tokio::test]
