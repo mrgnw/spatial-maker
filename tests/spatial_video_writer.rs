@@ -515,3 +515,49 @@ fn one_process_can_write_many_files() {
         write_yuv(&dir.path().join("many.mov"), &format(PixelFormat::Nv12));
     }
 }
+
+#[test]
+fn audio_is_written_next_to_the_video() {
+    let dir = tempfile::tempdir().unwrap();
+    let audio = dir.path().join("tone.m4a");
+    run(
+        "ffmpeg",
+        &[
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=d=0.5",
+            audio.to_str().unwrap(),
+        ],
+    );
+    let path = output_path(&dir, "audio.mov");
+    let format = format(PixelFormat::P010);
+    let eye = to_bytes(&eye_samples(200, 401, 602), PixelFormat::P010);
+    let mut writer =
+        SpatialVideoWriter::new(&path, Some(&audio), &format, &SpatialMetadata::default()).unwrap();
+    for _ in 0..15 {
+        writer.append_raw(&eye, &eye).unwrap();
+    }
+    writer.finish().unwrap();
+    let probed = run(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-show_entries",
+            "stream=codec_name",
+            "-of",
+            "default=nw=1:nk=1",
+            path.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(
+        String::from_utf8(probed)
+            .unwrap()
+            .split_whitespace()
+            .collect::<Vec<_>>(),
+        ["hevc", "aac"]
+    );
+}
