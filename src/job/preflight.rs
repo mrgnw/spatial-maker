@@ -5,6 +5,7 @@ use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, ErrorKind};
 use std::os::unix::fs::MetadataExt;
+use std::path::Path;
 use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -94,7 +95,7 @@ fn check_writable(job: &Job) -> Result<(), Failure> {
 		})
 }
 
-fn probe(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Failure> {
+pub(super) fn ffprobe(path: &Path, watch: &Watch, progress: &mut Progress) -> Result<Value, Failure> {
 	let invalid = |detail: &str| Failure::new(Reason::InvalidProbeOutput, detail);
 	let output = watch.output(
 		Command::new("ffprobe")
@@ -107,21 +108,37 @@ fn probe(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Fai
 				"-of",
 				"json",
 			])
-			.arg(&job.source),
+			.arg(path),
 		progress,
 		collect,
 	)?;
 	if !output.status.success() {
-		return Err(invalid("ffprobe cannot read the source"));
+		return Err(invalid("ffprobe cannot read the file"));
 	}
-	let probe: Value =
-		serde_json::from_slice(&output.stdout).map_err(|_| invalid("ffprobe wrote invalid JSON"))?;
-	let stream = probe["streams"]
+	serde_json::from_slice(&output.stdout).map_err(|_| invalid("ffprobe wrote invalid JSON"))
+}
+
+pub(super) fn video_stream(probe: &Value) -> Result<&Value, Failure> {
+	probe["streams"]
 		.as_array()
-		.ok_or_else(|| invalid("no stream list"))?
+		.ok_or_else(|| Failure::new(Reason::InvalidProbeOutput, "no stream list"))?
 		.iter()
 		.find(|stream| stream["codec_type"] == "video" && stream["disposition"]["attached_pic"] != 1)
-		.ok_or_else(|| Failure::new(Reason::VideoMissing, "no video stream"))?;
+		.ok_or_else(|| Failure::new(Reason::VideoMissing, "no video stream"))
+}
+
+pub(super) fn bit_depth(probe: &Value, pixel_format: &str) -> Option<u64> {
+	probe["pixel_formats"]
+		.as_array()?
+		.iter()
+		.find(|format| format["name"] == pixel_format)?["components"][0]["bit_depth"]
+		.as_u64()
+}
+
+fn probe(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Failure> {
+	let invalid = |detail: &str| Failure::new(Reason::InvalidProbeOutput, detail);
+	let probe = ffprobe(&job.source, watch, progress)?;
+	let stream = video_stream(&probe)?;
 
 	if stream["codec_name"] == "hevc" && has_two_views(&stream["view_ids_available"]) {
 		return Err(Failure::new(
@@ -138,11 +155,7 @@ fn probe(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Fai
 	) else {
 		return Err(invalid("video size or pixel format is unknown"));
 	};
-	let bit_depth = probe["pixel_formats"]
-		.as_array()
-		.and_then(|formats| formats.iter().find(|format| format["name"] == pixel_format))
-		.and_then(|format| format["components"][0]["bit_depth"].as_u64())
-		.ok_or_else(|| invalid("bit depth is unknown"))?;
+	let bit_depth = bit_depth(&probe, pixel_format).ok_or_else(|| invalid("bit depth is unknown"))?;
 	let transfer = stream["color_transfer"].as_str().unwrap_or_default();
 	if bit_depth > 10 || HDR_TRANSFERS.contains(&transfer) {
 		let detail = format!("{bit_depth}-bit, transfer {transfer}");
