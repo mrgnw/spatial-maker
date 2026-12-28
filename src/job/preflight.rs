@@ -155,14 +155,27 @@ fn probe(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Fai
 	}
 	check_eye_size(job, width, height)?;
 
-	let duration = probe["format"]["duration"]
-		.as_str()
-		.and_then(|text| text.parse().ok())
+	let duration = stream_seconds(stream)
+		.or_else(|| clock_seconds(&probe["format"]["duration"]))
 		.unwrap_or(0.0);
 	Ok(Video {
 		stream: index,
 		duration,
 	})
+}
+
+fn stream_seconds(stream: &Value) -> Option<f64> {
+	[&stream["duration"], &stream["tags"]["DURATION"]]
+		.into_iter()
+		.filter_map(clock_seconds)
+		.reduce(f64::min)
+}
+
+fn clock_seconds(value: &Value) -> Option<f64> {
+	value
+		.as_str()?
+		.split(':')
+		.try_fold(0.0, |total, part| Some(total * 60.0 + part.parse::<f64>().ok()?))
 }
 
 fn has_two_views(view_ids: &Value) -> bool {
