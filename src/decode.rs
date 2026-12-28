@@ -98,6 +98,7 @@ struct Source {
 	format: YuvFormat,
 	declared_frames: Option<u64>,
 	declares_slots: bool,
+	declared_end: Option<f64>,
 }
 
 struct Stall {
@@ -147,6 +148,9 @@ pub struct YuvDecoder {
 	errors: JoinHandle<String>,
 	frames: u64,
 	ended: bool,
+	last: Option<FrameTime>,
+	end: Option<FrameTime>,
+	declared_end: Option<f64>,
 }
 
 impl YuvDecoder {
@@ -167,7 +171,7 @@ impl YuvDecoder {
 	}
 
 	fn spawn(mut command: Command, input: &Path, source: Source, stall: Stall) -> Result<Self, DecodeError> {
-		let Source { width, height, format, declared_frames, declares_slots } = source;
+		let Source { width, height, format, declared_frames, declares_slots, declared_end } = source;
 		let mut child = command
 			.stdin(Stdio::null())
 			.stdout(Stdio::piped())
@@ -195,6 +199,9 @@ impl YuvDecoder {
 			errors,
 			frames: 0,
 			ended: false,
+			last: None,
+			end: None,
+			declared_end,
 		})
 	}
 
@@ -208,6 +215,10 @@ impl YuvDecoder {
 
 	pub fn format(&self) -> YuvFormat {
 		self.format
+	}
+
+	pub fn end(&self) -> Option<FrameTime> {
+		self.end
 	}
 
 	pub async fn next_frame(&mut self) -> Result<Option<YuvFrame>, DecodeError> {
@@ -231,13 +242,17 @@ impl YuvDecoder {
 		if filled < size {
 			self.finish().await?;
 			return match filled {
-				0 => Ok(None),
+				0 => {
+					self.end = self.last_frame_end().await?;
+					Ok(None)
+				}
 				_ => Err(DecodeError::Media(format!("partial frame of {filled} bytes"))),
 			};
 		}
 
 		let time = time.ok_or_else(|| DecodeError::Media("frame without a presentation time".to_string()))?;
 		self.frames += 1;
+		self.last = Some(time);
 		self.ended = false;
 		Ok(Some(YuvFrame { time, data }))
 	}
@@ -268,6 +283,40 @@ impl YuvDecoder {
 			return Err(DecodeError::Media("no frames".to_string()));
 		}
 		self.check_complete().await
+	}
+
+	async fn last_frame_end(&self) -> Result<Option<FrameTime>, DecodeError> {
+		let last = self.last.expect("a finished stream has a frame");
+		let ticks_per_second = f64::from(last.timebase_den) / f64::from(last.timebase_num);
+		let at = |seconds: f64| {
+			let pts = (seconds * ticks_per_second).round() as i64;
+			(pts > last.pts).then_some(FrameTime { pts, ..last })
+		};
+		if let Some(end) = self.declared_end.and_then(at) {
+			return Ok(Some(end));
+		}
+		let mut child = Command::new("ffprobe")
+			.args(["-v", "error", "-select_streams", "V:0"])
+			.args(["-read_intervals", &format!("{:.6}%", last.seconds().max(0.0))])
+			.args(["-show_entries", "frame=duration_time", "-of", "default=nw=1:nk=1"])
+			.arg(&self.input)
+			.stdin(Stdio::null())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::null())
+			.kill_on_drop(true)
+			.spawn()
+			.map_err(|e| DecodeError::ToolUnavailable(format!("ffprobe: {e}")))?;
+		let mut lines = BufReader::new(child.stdout.take().expect("stdout is piped")).lines();
+		let read_error = |e| DecodeError::Media(format!("cannot read the last frame: {e}"));
+		let mut duration = None;
+		while let Some(line) = self.stall.limit(lines.next_line()).await?.map_err(read_error)? {
+			duration = line.parse::<f64>().ok();
+		}
+		let status = self.stall.limit(child.wait()).await?.map_err(read_error)?;
+		if !status.success() {
+			return Err(DecodeError::Media(format!("cannot read the last frame: ffprobe {status}")));
+		}
+		Ok(duration.and_then(|seconds| at(last.seconds() + seconds)))
 	}
 
 	async fn check_complete(&self) -> Result<(), DecodeError> {
@@ -361,8 +410,8 @@ fn parse_time(line: &str) -> Option<FrameTime> {
 }
 
 async fn probe(input: &Path, stall: &Stall) -> Result<Source, DecodeError> {
-	let entries =
-		"stream=width,height,pix_fmt,nb_frames:stream_side_data=rotation:format=format_name:pixel_format";
+	let entries = "stream=width,height,pix_fmt,nb_frames,start_time,duration:stream_side_data=rotation:\
+		 format=format_name:pixel_format";
 	let mut command = Command::new("ffprobe");
 	command
 		.args(["-v", "error", "-select_streams", "V:0", "-show_pixel_formats"])
@@ -407,7 +456,12 @@ async fn probe(input: &Path, stall: &Stall) -> Result<Source, DecodeError> {
 	let declared_frames = stream["nb_frames"].as_str().and_then(|frames| frames.parse().ok());
 	let declares_slots = json["format"]["format_name"] == "avi";
 
-	Ok(Source { width, height, format, declared_frames, declares_slots })
+	let seconds = |name: &str| stream[name].as_str().and_then(|seconds| seconds.parse::<f64>().ok());
+	let mov = json["format"]["format_name"].as_str().is_some_and(|name| name.starts_with("mov,"));
+	let declared_end =
+		seconds("start_time").zip(seconds("duration")).filter(|_| mov).map(|(start, length)| start + length);
+
+	Ok(Source { width, height, format, declared_frames, declares_slots, declared_end })
 }
 
 #[cfg(test)]
@@ -509,6 +563,30 @@ mod tests {
 
 		let (_, frames) = assert_matches_ffprobe(&offset).await;
 		assert!((frames[0].time.seconds() - 5.0).abs() < 0.001);
+	}
+
+	#[tokio::test]
+	async fn reports_where_the_last_frame_ends() {
+		let dir = tempfile::tempdir().unwrap();
+		let base = clip(dir.path(), "vfr.mp4", "yuv420p", &[]);
+		for name in ["offset.mp4", "offset.mkv"] {
+			let path = dir.path().join(name);
+			let args = ["-v", "error", "-i", base.to_str().unwrap(), "-c", "copy", "-output_ts_offset", "5"];
+			run("ffmpeg", &args, &path);
+
+			let (decoder, _) = decode(&path).await.unwrap();
+			let json = probe_json(&path, "stream=start_time,duration:frame=pts_time,duration_time");
+			let seconds = |value: &serde_json::Value| value.as_str().unwrap().parse::<f64>().unwrap();
+			let expected = if name.ends_with(".mp4") {
+				let track = &json["streams"][0];
+				seconds(&track["start_time"]) + seconds(&track["duration"])
+			} else {
+				let last = json["frames"].as_array().unwrap().last().unwrap();
+				seconds(&last["pts_time"]) + seconds(&last["duration_time"])
+			};
+			let end = decoder.end().expect("the source stores it").seconds();
+			assert!((end - expected).abs() <= 0.001, "{name}: ends at {end}, not {expected}");
+		}
 	}
 
 	#[tokio::test]
@@ -663,6 +741,7 @@ mod tests {
 			format: YuvFormat::Nv12,
 			declared_frames: None,
 			declares_slots: false,
+			declared_end: None,
 		};
 		YuvDecoder::spawn(command, Path::new("scripted"), source, Stall::new(limit)).unwrap()
 	}

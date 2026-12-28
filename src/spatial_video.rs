@@ -1,10 +1,11 @@
 use crate::decode::FrameTime;
 use crate::error::{SpatialError, SpatialResult};
+use crate::mov_end;
 use crate::fov::DEFAULT_HORIZONTAL_FOV_DEGREES;
 use image::DynamicImage;
 use std::ffi::{c_void, CStr, CString};
 use std::os::raw::c_char;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 extern "C" {
     fn spatial_writer_create(
@@ -163,6 +164,8 @@ impl Default for SpatialMetadata {
 pub struct SpatialVideoWriter {
     writer: *mut c_void,
     format: VideoFormat,
+    output: PathBuf,
+    times: Option<(FrameTime, FrameTime)>,
 }
 
 impl SpatialVideoWriter {
@@ -230,6 +233,8 @@ impl SpatialVideoWriter {
         Ok(Self {
             writer,
             format: *format,
+            output: output_path.to_path_buf(),
+            times: None,
         })
     }
 
@@ -280,11 +285,29 @@ impl SpatialVideoWriter {
                 writer_cause(&cause)
             )));
         }
+        let first = self.times.map_or(time, |(first, _)| first);
+        self.times = Some((first, time));
         Ok(())
     }
 
-    pub fn finish(self) -> SpatialResult<()> {
+    pub fn finish_at(mut self, end: FrameTime) -> SpatialResult<()> {
+        let Some((first, last)) = self.times else {
+            return self.finish();
+        };
+        if end.seconds() <= last.seconds() {
+            return Err(SpatialError::Other(format!("end {end:?} is not after the last frame {last:?}")));
+        }
+        let seconds = end.seconds() - first.seconds();
+        let ticks = (seconds * f64::from(mov_end::TIMESCALE)).round() as u64;
+        let output = std::mem::take(&mut self.output);
+        self.finish()?;
+        mov_end::set_video_duration(&output, ticks)
+            .map_err(|e| SpatialError::Other(format!("cannot set the video end: {e}")))
+    }
+
+    pub fn finish(mut self) -> SpatialResult<()> {
         let writer = self.writer;
+        drop(std::mem::take(&mut self.output));
         std::mem::forget(self);
         let mut cause = [0 as c_char; ERROR_CAPACITY];
         let status =

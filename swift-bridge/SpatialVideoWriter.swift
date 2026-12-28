@@ -5,6 +5,7 @@ import Foundation
 import VideoToolbox
 
 let appendTimeoutSeconds = 30.0
+let movieTimeScale: CMTimeScale = 90000
 
 @available(macOS 14.0, *)
 final class SpatialVideoWriter {
@@ -43,6 +44,8 @@ final class SpatialVideoWriter {
 			AVVideoCompressionPropertiesKey: compression,
 		])
 		videoInput.expectsMediaDataInRealTime = false
+		videoInput.mediaTimeScale = movieTimeScale
+		writer.movieTimeScale = movieTimeScale
 		adaptor = AVAssetWriterInputTaggedPixelBufferGroupAdaptor(
 			assetWriterInput: videoInput,
 			sourcePixelBufferAttributes: [
