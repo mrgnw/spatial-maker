@@ -507,7 +507,7 @@ fn save_spatial_photo(
     use crate::spatial_photo::write_spatial_photo;
     use crate::spatial_video::SpatialMetadata;
 
-    let metadata = SpatialMetadata { horizontal_fov_degrees, disparity_adjustment, ..SpatialMetadata::default() };
+    let metadata = SpatialMetadata { horizontal_fov_degrees: Some(horizontal_fov_degrees), disparity_adjustment, ..SpatialMetadata::default() };
     write_spatial_photo(path, left, right, quality, &metadata)
 }
 

@@ -20,7 +20,7 @@ final class SpatialVideoWriter {
 
 	init(
 		outputURL: URL, audioSourceURL: URL?, width: Int, height: Int, fps: Double,
-		pixelFormat: InputPixelFormat, spatial: SpatialMetadata
+		pixelFormat: InputPixelFormat, projection: Projection, spatial: SpatialMetadata
 	) throws {
 		precondition(width > 0 && height > 0 && fps > 0)
 		precondition(pixelFormat == .rgb8 || (width % 2 == 0 && height % 2 == 0))
@@ -31,7 +31,7 @@ final class SpatialVideoWriter {
 		self.fps = fps
 		self.pixelFormat = pixelFormat
 
-		var compression = spatial.compressionProperties()
+		var compression = try spatial.compressionProperties(projection: projection)
 		if pixelFormat == .p010 {
 			compression[kVTCompressionPropertyKey_ProfileLevel] = kVTProfileLevel_HEVC_Main10_AutoLevel
 		}
@@ -163,13 +163,30 @@ enum InputPixelFormat: Int32 {
 	}
 }
 
+enum Projection: Int32 {
+	case rectilinear = 0
+	case halfEquirectangular = 1
+	case equirectangular = 2
+	case fisheye = 3
+
+	@available(macOS 15.0, *)
+	var coreMediaKind: CFString {
+		switch self {
+		case .rectilinear: kCMFormatDescriptionProjectionKind_Rectilinear
+		case .halfEquirectangular: kCMFormatDescriptionProjectionKind_HalfEquirectangular
+		case .equirectangular: kCMFormatDescriptionProjectionKind_Equirectangular
+		case .fisheye: "Fisheye" as CFString
+		}
+	}
+}
+
 struct SpatialMetadata {
 	let baselineMicrometers: UInt32
 	let horizontalFOVMillidegrees: UInt32
 	let disparityAdjustment: Int32
 
 	@available(macOS 14.0, *)
-	func compressionProperties() -> [CFString: Any] {
+	func compressionProperties(projection: Projection) throws -> [CFString: Any] {
 		var properties: [CFString: Any] = [
 			kVTCompressionPropertyKey_MVHEVCVideoLayerIDs: [0, 1],
 			kVTCompressionPropertyKey_MVHEVCViewIDs: [0, 1],
@@ -181,11 +198,13 @@ struct SpatialMetadata {
 			kVTCompressionPropertyKey_HorizontalDisparityAdjustment: disparityAdjustment,
 			kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 2.0,
 		]
-		if #available(macOS 14.4, *) {
+		if #available(macOS 14.4, *), horizontalFOVMillidegrees > 0 {
 			properties[kVTCompressionPropertyKey_HorizontalFieldOfView] = horizontalFOVMillidegrees
 		}
 		if #available(macOS 15.0, *) {
-			properties[kVTCompressionPropertyKey_ProjectionKind] = kCMFormatDescriptionProjectionKind_Rectilinear
+			properties[kVTCompressionPropertyKey_ProjectionKind] = projection.coreMediaKind
+		} else if projection != .rectilinear {
+			throw WriterError.setup("\(projection) projection needs macOS 15 or later")
 		}
 		return properties
 	}
@@ -280,6 +299,7 @@ public func spatialWriterCreate(
 	_ height: Int32,
 	_ fps: Double,
 	_ pixelFormatCode: Int32,
+	_ projectionCode: Int32,
 	_ baselineMicrometers: UInt32,
 	_ horizontalFOVMillidegrees: UInt32,
 	_ disparityAdjustment: Int32
@@ -290,6 +310,10 @@ public func spatialWriterCreate(
 	}
 	guard let pixelFormat = InputPixelFormat(rawValue: pixelFormatCode) else {
 		print("spatial writer: unknown pixel format \(pixelFormatCode)")
+		return nil
+	}
+	guard let projection = Projection(rawValue: projectionCode) else {
+		print("spatial writer: unknown projection \(projectionCode)")
 		return nil
 	}
 	let outputURL = URL(fileURLWithPath: String(cString: outputPathPtr))
@@ -303,7 +327,7 @@ public func spatialWriterCreate(
 		let writer = try SpatialVideoWriter(
 			outputURL: outputURL, audioSourceURL: audioURL,
 			width: Int(width), height: Int(height), fps: fps,
-			pixelFormat: pixelFormat, spatial: spatial
+			pixelFormat: pixelFormat, projection: projection, spatial: spatial
 		)
 		return Unmanaged.passRetained(writer).toOpaque()
 	} catch {

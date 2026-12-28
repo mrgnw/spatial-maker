@@ -1,4 +1,5 @@
 use crate::error::{SpatialError, SpatialResult};
+use crate::fov::DEFAULT_HORIZONTAL_FOV_DEGREES;
 use crate::spatial_video::{path_to_cstring, SpatialMetadata};
 use image::DynamicImage;
 use std::os::raw::c_char;
@@ -37,6 +38,9 @@ pub fn write_spatial_photo(
         )));
     }
     let (width, height) = left.dimensions();
+    let horizontal_fov_degrees = metadata
+        .horizontal_fov_degrees
+        .unwrap_or(DEFAULT_HORIZONTAL_FOV_DEGREES);
     let output = path_to_cstring(output_path)?;
     let status = unsafe {
         spatial_photo_write(
@@ -47,7 +51,7 @@ pub fn write_spatial_photo(
             height as i32,
             quality as f64 / 100.0,
             (metadata.baseline_mm * 1000.0).round() as u32,
-            (metadata.horizontal_fov_degrees * 1000.0).round() as u32,
+            (horizontal_fov_degrees * 1000.0).round() as u32,
             (metadata.disparity_adjustment * 10000.0).round() as i32,
         )
     };
