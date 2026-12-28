@@ -1,3 +1,4 @@
+pub mod decode;
 pub mod depth;
 pub mod depth_filter;
 pub mod depth_refine;
