@@ -737,6 +737,91 @@ fn frame_times_come_from_the_caller() {
 	}
 }
 
+fn audio_start_and_end(path: &Path) -> (f64, f64) {
+    let spans = run(
+        "ffprobe",
+        &[
+            "-v",
+            "error",
+            "-select_streams",
+            "a:0",
+            "-show_entries",
+            "frame=pts_time,duration_time",
+            "-of",
+            "csv=p=0",
+            path.to_str().unwrap(),
+        ],
+    );
+    let spans: Vec<(f64, f64)> = String::from_utf8(spans)
+        .unwrap()
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split(',').map(str::parse);
+            Some((fields.next()?.ok()?, fields.next()?.ok()?))
+        })
+        .collect();
+    let (last, duration) = spans[spans.len() - 1];
+    (spans[0].0, last + duration)
+}
+
+#[test]
+fn audio_keeps_its_offset_from_the_video_and_its_length() {
+    let dir = tempfile::tempdir().unwrap();
+    let eye = to_bytes(&eye_samples(200, 401, 602), PixelFormat::Nv12);
+    for (name, video_delay, audio_delay) in
+        [("audio-first", "0.5", "0"), ("video-first", "0", "0.5")]
+    {
+        let source = dir.path().join(format!("{name}.mp4"));
+        let mut args = vec!["-v", "error", "-itsoffset", video_delay, "-f", "lavfi"];
+        args.extend([
+            "-i",
+            "testsrc2=s=64x64:r=30:d=0.5",
+            "-itsoffset",
+            audio_delay,
+        ]);
+        args.extend([
+            "-f",
+            "lavfi",
+            "-i",
+            "sine=r=48000:d=1.5",
+            "-c:v",
+            "libx264",
+            "-c:a",
+            "aac",
+        ]);
+        args.push(source.to_str().unwrap());
+        run("ffmpeg", &args);
+        let video_start = frame_seconds(&source)[0];
+        let (audio_start, audio_end) = audio_start_and_end(&source);
+
+        let path = output_path(&dir, &format!("{name}.mov"));
+        let mut writer = SpatialVideoWriter::new(
+            &path,
+            Some(&source),
+            &format(PixelFormat::Nv12),
+            &SpatialMetadata::default(),
+        )
+        .unwrap();
+        let first = (video_start * 30.0).round() as usize;
+        for index in first..first + 15 {
+            writer.append_raw(&eye, &eye, at(index)).unwrap();
+        }
+        writer.finish().unwrap();
+
+        let (written_start, written_end) = audio_start_and_end(&path);
+        let offset_error = (written_start - frame_seconds(&path)[0]) - (audio_start - video_start);
+        assert!(
+            offset_error.abs() <= 0.001,
+            "{name}: audio moved {offset_error} s against the video"
+        );
+        let length_error = (written_end - written_start) - (audio_end - audio_start);
+        assert!(
+            length_error.abs() <= 0.05,
+            "{name}: audio length changed by {length_error} s"
+        );
+    }
+}
+
 #[test]
 fn a_time_that_does_not_advance_is_rejected() {
 	let dir = tempfile::tempdir().unwrap();
