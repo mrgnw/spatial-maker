@@ -3314,6 +3314,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "signal-hook",
  "tar",
  "tempfile",
  "thiserror 2.0.18",
