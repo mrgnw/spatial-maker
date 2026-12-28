@@ -6,6 +6,7 @@ use spatial_maker::spatial_video::{
 };
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::{Arc, Barrier};
 
 const WIDTH: u32 = 330;
 const HEIGHT: u32 = 250;
@@ -601,19 +602,72 @@ fn audio_is_written_next_to_the_video() {
     );
 }
 
-#[test]
-fn a_writer_failure_reports_its_cause() {
-	let dir = tempfile::tempdir().unwrap();
-	let path = dir.path().join("missing").join("out.mov");
-	let error = match SpatialVideoWriter::new(
-		&path,
-		None,
+fn writer_failure(path: &Path, audio: Option<&Path>) -> String {
+	match SpatialVideoWriter::new(
+		path,
+		audio,
 		&format(PixelFormat::Nv12),
 		&SpatialMetadata::default(),
 	) {
 		Ok(_) => panic!("the writer started for {}", path.display()),
 		Err(error) => error.to_string(),
-	};
+	}
+}
+
+#[test]
+fn a_writer_failure_reports_its_cause() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("missing").join("out.mov");
+	let error = writer_failure(&path, None);
 	assert!(error.contains("Failed to start MV-HEVC writer"), "{error}");
 	assert!(error.contains("startWriting"), "{error}");
+}
+
+#[test]
+fn writers_failing_together_keep_their_own_causes() {
+	let dir = tempfile::tempdir().unwrap();
+	let silent = dir.path().join("silent.mp4");
+	run(
+		"ffmpeg",
+		&[
+			"-v",
+			"error",
+			"-y",
+			"-f",
+			"lavfi",
+			"-i",
+			"testsrc2=s=64x64:r=10:d=0.2",
+			"-an",
+			"-c:v",
+			"libx264",
+			"-qp",
+			"4",
+			silent.to_str().unwrap(),
+		],
+	);
+	let missing_directory = dir.path().join("missing").join("out.mov");
+	let silent_audio = output_path(&dir, "silent-audio.mov");
+	let barrier = Arc::new(Barrier::new(2));
+
+	let missing = {
+		let barrier = Arc::clone(&barrier);
+		std::thread::spawn(move || {
+			barrier.wait();
+			writer_failure(&missing_directory, None)
+		})
+	};
+	let audio = {
+		let barrier = Arc::clone(&barrier);
+		std::thread::spawn(move || {
+			barrier.wait();
+			writer_failure(&silent_audio, Some(&silent))
+		})
+	};
+
+	let missing_error = missing.join().unwrap();
+	let audio_error = audio.join().unwrap();
+	assert!(missing_error.contains("out.mov"), "{missing_error}");
+	assert!(!missing_error.contains("no audio track"), "{missing_error}");
+	assert!(audio_error.contains("no audio track"), "{audio_error}");
+	assert!(!audio_error.contains("startWriting"), "{audio_error}");
 }
