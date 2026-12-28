@@ -507,3 +507,11 @@ fn rgb_input_writes_bt709_and_refuses_other_matrices() {
         );
     }
 }
+
+#[test]
+fn one_process_can_write_many_files() {
+    let dir = tempfile::tempdir().unwrap();
+    for _ in 0..60 {
+        write_yuv(&dir.path().join("many.mov"), &format(PixelFormat::Nv12));
+    }
+}
