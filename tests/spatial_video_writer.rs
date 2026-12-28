@@ -600,3 +600,20 @@ fn audio_is_written_next_to_the_video() {
         ["hevc", "aac"]
     );
 }
+
+#[test]
+fn a_writer_failure_reports_its_cause() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("missing").join("out.mov");
+	let error = match SpatialVideoWriter::new(
+		&path,
+		None,
+		&format(PixelFormat::Nv12),
+		&SpatialMetadata::default(),
+	) {
+		Ok(_) => panic!("the writer started for {}", path.display()),
+		Err(error) => error.to_string(),
+	};
+	assert!(error.contains("Failed to start MV-HEVC writer"), "{error}");
+	assert!(error.contains("startWriting"), "{error}");
+}
