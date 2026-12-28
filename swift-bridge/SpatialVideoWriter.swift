@@ -339,6 +339,10 @@ public func spatialWriterCreate(
 		print("spatial writer: unknown projection \(projectionCode)")
 		return nil
 	}
+	guard VTIsStereoMVHEVCEncodeSupported() else {
+		print("spatial writer: this Mac cannot encode MV-HEVC")
+		return nil
+	}
 	let outputURL = URL(fileURLWithPath: String(cString: outputPathPtr))
 	let audioURL = audioSourcePathPtr.map { URL(fileURLWithPath: String(cString: $0)) }
 	let spatial = SpatialMetadata(
@@ -346,20 +350,22 @@ public func spatialWriterCreate(
 		horizontalFOVMillidegrees: horizontalFOVMillidegrees,
 		disparityAdjustment: disparityAdjustment
 	)
-	do {
-		let writer = try SpatialVideoWriter(
-			outputURL: outputURL, audioSourceURL: audioURL,
-			width: Int(width), height: Int(height), fps: fps,
-			pixelFormat: pixelFormat, projection: projection,
-			color: ColorTags(
-				primaries: colorPrimaries, transfer: colorTransfer, matrix: colorMatrix, fullRange: colorFullRange
-			),
-			spatial: spatial
-		)
-		return Unmanaged.passRetained(writer).toOpaque()
-	} catch {
-		print("spatial writer: \(error)")
-		return nil
+	return autoreleasepool {
+		do {
+			let writer = try SpatialVideoWriter(
+				outputURL: outputURL, audioSourceURL: audioURL,
+				width: Int(width), height: Int(height), fps: fps,
+				pixelFormat: pixelFormat, projection: projection,
+				color: ColorTags(
+					primaries: colorPrimaries, transfer: colorTransfer, matrix: colorMatrix, fullRange: colorFullRange
+				),
+				spatial: spatial
+			)
+			return Unmanaged.passRetained(writer).toOpaque()
+		} catch {
+			print("spatial writer: \(error)")
+			return nil
+		}
 	}
 }
 
@@ -371,12 +377,14 @@ public func spatialWriterAppend(
 ) -> Int32 {
 	guard #available(macOS 14.0, *) else { return -1 }
 	let writer = Unmanaged<SpatialVideoWriter>.fromOpaque(writerPtr).takeUnretainedValue()
-	do {
-		try writer.append(left: left, right: right)
-		return 0
-	} catch {
-		print("spatial writer: \(error)")
-		return -2
+	return autoreleasepool {
+		do {
+			try writer.append(left: left, right: right)
+			return 0
+		} catch {
+			print("spatial writer: \(error)")
+			return -2
+		}
 	}
 }
 
@@ -384,11 +392,13 @@ public func spatialWriterAppend(
 public func spatialWriterFinish(_ writerPtr: UnsafeMutableRawPointer) -> Int32 {
 	guard #available(macOS 14.0, *) else { return -1 }
 	let writer = Unmanaged<SpatialVideoWriter>.fromOpaque(writerPtr).takeRetainedValue()
-	do {
-		try writer.finish()
-		return 0
-	} catch {
-		print("spatial writer: \(error)")
-		return -2
+	return autoreleasepool {
+		do {
+			try writer.finish()
+			return 0
+		} catch {
+			print("spatial writer: \(error)")
+			return -2
+		}
 	}
 }
