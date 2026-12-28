@@ -1,17 +1,30 @@
-use std::fs::OpenOptions;
+use std::ffi::OsString;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::Path;
 
 pub(crate) const TIMESCALE: u32 = 90000;
 const MOOV_LIMIT: u64 = 256 << 20;
-const STTS_ENTRY: usize = 8;
+const SAMPLE_LIMIT: usize = 1 << 24;
 
 fn invalid(detail: &str) -> io::Error {
 	io::Error::new(io::ErrorKind::InvalidData, detail.to_string())
 }
 
 pub(crate) fn set_video_duration(path: &Path, ticks: u64) -> io::Result<()> {
+	let mut name = OsString::from("sm-end-");
+	name.push(path.file_name().ok_or_else(|| invalid("no file name"))?);
+	let copy = path.with_file_name(name);
+	let replaced =
+		fs::copy(path, &copy).and_then(|_| rewrite(&copy, ticks)).and_then(|()| fs::rename(&copy, path));
+	if replaced.is_err() {
+		let _ = fs::remove_file(&copy);
+	}
+	replaced
+}
+
+fn rewrite(path: &Path, ticks: u64) -> io::Result<()> {
 	let mut file = OpenOptions::new().read(true).write(true).open(path)?;
 	let length = file.metadata()?.len();
 	let mut at = 0;
@@ -19,7 +32,7 @@ pub(crate) fn set_video_duration(path: &Path, ticks: u64) -> io::Result<()> {
 		let mut header = [0; 16];
 		file.seek(SeekFrom::Start(at))?;
 		file.read_exact(&mut header[..8])?;
-		let mut size = u64::from(u32::from_be_bytes(header[..4].try_into().unwrap()));
+		let mut size = u64::from(read_u32(&header, 0));
 		if size == 1 {
 			file.read_exact(&mut header[8..])?;
 			size = u64::from_be_bytes(header[8..].try_into().unwrap());
@@ -38,14 +51,15 @@ pub(crate) fn set_video_duration(path: &Path, ticks: u64) -> io::Result<()> {
 	patch(&mut moov, ticks)?;
 	file.seek(SeekFrom::Start(at))?;
 	file.write_all(&moov)?;
-	file.set_len(at + moov.len() as u64)
+	file.set_len(at + moov.len() as u64)?;
+	file.sync_all()
 }
 
 fn children(data: &[u8], parent: &Range<usize>) -> Vec<([u8; 4], Range<usize>)> {
 	let mut found = Vec::new();
 	let mut at = parent.start + 8;
 	while at + 8 <= parent.end {
-		let size = u32::from_be_bytes(data[at..at + 4].try_into().unwrap()) as usize;
+		let size = read_u32(data, at) as usize;
 		if size < 8 || at + size > parent.end {
 			break;
 		}
@@ -55,12 +69,35 @@ fn children(data: &[u8], parent: &Range<usize>) -> Vec<([u8; 4], Range<usize>)> 
 	found
 }
 
+fn find(data: &[u8], parent: &Range<usize>, name: &[u8; 4]) -> Option<Range<usize>> {
+	children(data, parent).into_iter().find(|(found, _)| found == name).map(|(_, range)| range)
+}
+
 fn child(data: &[u8], parent: &Range<usize>, name: &[u8; 4]) -> io::Result<Range<usize>> {
-	children(data, parent)
-		.into_iter()
-		.find(|(found, _)| found == name)
-		.map(|(_, range)| range)
-		.ok_or_else(|| invalid(&format!("no {} box", String::from_utf8_lossy(name))))
+	find(data, parent, name).ok_or_else(|| invalid(&format!("no {} box", String::from_utf8_lossy(name))))
+}
+
+struct VideoTrack {
+	trak: Range<usize>,
+	mdia: Range<usize>,
+	minf: Range<usize>,
+	stbl: Range<usize>,
+}
+
+fn video_track(moov: &[u8]) -> io::Result<VideoTrack> {
+	for (name, trak) in children(moov, &(0..moov.len())) {
+		if &name != b"trak" {
+			continue;
+		}
+		let mdia = child(moov, &trak, b"mdia")?;
+		let hdlr = child(moov, &mdia, b"hdlr")?;
+		if &moov[hdlr.start + 16..hdlr.start + 20] == b"vide" {
+			let minf = child(moov, &mdia, b"minf")?;
+			let stbl = child(moov, &minf, b"stbl")?;
+			return Ok(VideoTrack { trak, mdia, minf, stbl });
+		}
+	}
+	Err(invalid("no video track"))
 }
 
 #[derive(Clone, Copy)]
@@ -102,30 +139,90 @@ fn write_u32(data: &mut [u8], at: usize, value: u32) {
 	data[at..at + 4].copy_from_slice(&value.to_be_bytes());
 }
 
+fn samples(data: &[u8], table: &Range<usize>) -> io::Result<Vec<u32>> {
+	let runs = read_u32(data, table.start + 12) as usize;
+	if table.len() < 16 || runs > (table.len() - 16) / 8 {
+		return Err(invalid("a sample table is shorter than its entry count"));
+	}
+	let mut values = Vec::new();
+	for run in 0..runs {
+		let at = table.start + 16 + run * 8;
+		let count = read_u32(data, at) as usize;
+		if count > SAMPLE_LIMIT - values.len() {
+			return Err(invalid("too many samples"));
+		}
+		values.resize(values.len() + count, read_u32(data, at + 4));
+	}
+	Ok(values)
+}
+
+fn table(name: &[u8; 4], values: &[u32]) -> Vec<u8> {
+	let mut runs: Vec<(u32, u32)> = Vec::new();
+	for &value in values {
+		match runs.last_mut() {
+			Some((count, last)) if *last == value => *count += 1,
+			_ => runs.push((1, value)),
+		}
+	}
+	let size = 16 + runs.len() as u32 * 8;
+	let header = [size.to_be_bytes(), *name, [0; 4], (runs.len() as u32).to_be_bytes()];
+	let entries = runs.iter().flat_map(|&(count, value)| [count.to_be_bytes(), value.to_be_bytes()]);
+	header.into_iter().chain(entries).flatten().collect()
+}
+
+fn replace_table(moov: &mut Vec<u8>, name: &[u8; 4], new: &[u8]) -> io::Result<()> {
+	let track = video_track(moov)?;
+	let old = find(moov, &track.stbl, name).unwrap_or(track.stbl.end..track.stbl.end);
+	let grown = new.len() as i64 - old.len() as i64;
+	moov.splice(old, new.iter().copied());
+	for start in [0, track.trak.start, track.mdia.start, track.minf.start, track.stbl.start] {
+		let size = i64::from(read_u32(moov, start)) + grown;
+		write_u32(moov, start, u32::try_from(size).map_err(|_| invalid("the movie header is too large"))?);
+	}
+	Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+struct Timing {
+	durations: Vec<u32>,
+	offsets: Vec<u32>,
+	shown_from: u32,
+}
+
+fn retime(shown: &[i64], length: i64) -> io::Result<Timing> {
+	let mut ordered = shown.to_vec();
+	ordered.sort_unstable();
+	let (Some(&first), Some(&last)) = (ordered.first(), ordered.last()) else {
+		return Err(invalid("no samples"));
+	};
+	let mut intervals = ordered.windows(2).map(|pair| pair[1] - pair[0]);
+	let mut durations = Vec::with_capacity(shown.len());
+	for &time in shown {
+		let duration = if time == last { Some(first + length - last) } else { intervals.next() };
+		let duration = duration.and_then(|duration| u32::try_from(duration).ok()).filter(|&ticks| ticks > 0);
+		durations.push(duration.ok_or_else(|| invalid("a frame would have no duration"))?);
+	}
+	let decoded: Vec<i64> = durations
+		.iter()
+		.scan(0, |next, &duration| {
+			let at = *next;
+			*next += i64::from(duration);
+			Some(at)
+		})
+		.collect();
+	let delay = decoded.iter().zip(shown).map(|(decoded, shown)| decoded - shown).max().unwrap_or(0).max(0);
+	let field = |value: i64| u32::try_from(value).map_err(|_| invalid("a frame time does not fit its field"));
+	let offsets = decoded.iter().zip(shown).map(|(decoded, shown)| field(shown + delay - decoded));
+	Ok(Timing { offsets: offsets.collect::<io::Result<_>>()?, durations, shown_from: field(delay)? })
+}
+
 fn patch(moov: &mut Vec<u8>, ticks: u64) -> io::Result<()> {
 	let root = 0..moov.len();
 	let mvhd = child(moov, &root, b"mvhd")?;
-	let traks: Vec<Range<usize>> = children(moov, &root)
-		.into_iter()
-		.filter(|(name, _)| name == b"trak")
-		.map(|(_, range)| range)
-		.collect();
-	let mut video = None;
-	for trak in &traks {
-		let mdia = child(moov, trak, b"mdia")?;
-		let hdlr = child(moov, &mdia, b"hdlr")?;
-		if &moov[hdlr.start + 16..hdlr.start + 20] == b"vide" {
-			video = Some((trak.clone(), mdia));
-		}
-	}
-	let (trak, mdia) = video.ok_or_else(|| invalid("no video track"))?;
-	let mdhd = child(moov, &mdia, b"mdhd")?;
-	let minf = child(moov, &mdia, b"minf")?;
-	let stbl = child(moov, &minf, b"stbl")?;
-	let stts = child(moov, &stbl, b"stts")?;
-	let edts = child(moov, &trak, b"edts")?;
-	let elst = child(moov, &edts, b"elst")?;
-	let tkhd = child(moov, &trak, b"tkhd")?;
+	let track = video_track(moov)?;
+	let tkhd = child(moov, &track.trak, b"tkhd")?;
+	let mdhd = child(moov, &track.mdia, b"mdhd")?;
+	let elst = child(moov, &child(moov, &track.trak, b"edts")?, b"elst")?;
 	for header in [&mvhd, &mdhd] {
 		let at = Field::new(moov, header, 20, 28).at;
 		if read_u32(moov, at) != TIMESCALE {
@@ -134,50 +231,97 @@ fn patch(moov: &mut Vec<u8>, ticks: u64) -> io::Result<()> {
 	}
 
 	let wide = moov[elst.start + 8] == 1;
-	let (entry, media_time) = if wide { (20, 8) } else { (12, 4) };
-	let mut shown = (0..read_u32(moov, elst.start + 12) as usize).filter_map(|index| {
+	let (entry, time_at) = if wide { (20, 8) } else { (12, 4) };
+	let mut edits = (0..read_u32(moov, elst.start + 12) as usize).filter_map(|index| {
 		let at = elst.start + 16 + index * entry;
-		let empty = moov[at + media_time..at + 2 * media_time].iter().all(|&byte| byte == 0xff);
-		(!empty).then_some(Field { at, wide })
+		let empty = moov[at + time_at..at + 2 * time_at].iter().all(|&byte| byte == 0xff);
+		(!empty).then_some((Field { at, wide }, Field { at: at + time_at, wide }))
 	});
-	let (Some(segment), None) = (shown.next(), shown.next()) else {
+	let (Some((segment, media_time)), None) = (edits.next(), edits.next()) else {
 		return Err(invalid("expected one edit that shows the video"));
 	};
-	drop(shown);
-	let extra = ticks as i64 - segment.get(moov) as i64;
-	if extra == 0 {
-		return Ok(());
-	}
-	let longer = |duration: u64| duration.checked_add_signed(extra).ok_or_else(|| invalid("bad duration"));
+	drop(edits);
 
-	for field in [segment, Field::new(moov, &tkhd, 28, 36), Field::new(moov, &mdhd, 24, 32)] {
-		let duration = longer(field.get(moov))?;
-		field.set(moov, duration)?;
+	let durations = samples(moov, &child(moov, &track.stbl, b"stts")?)?;
+	let offsets = match find(moov, &track.stbl, b"ctts") {
+		Some(ctts) => samples(moov, &ctts)?,
+		None => vec![0; durations.len()],
+	};
+	if offsets.len() != durations.len() {
+		return Err(invalid("the sample tables disagree"));
 	}
-	let longest = traks
+	let shown_from = media_time.get(moov) as i64;
+	let mut decoded = 0;
+	let shown: Vec<i64> = durations
 		.iter()
-		.map(|trak| Ok(Field::new(moov, &child(moov, trak, b"tkhd")?, 28, 36).get(moov)))
-		.collect::<io::Result<Vec<u64>>>()?;
-	Field::new(moov, &mvhd, 24, 32).set(moov, longest.into_iter().max().unwrap_or(0))?;
+		.zip(&offsets)
+		.map(|(&duration, &offset)| {
+			let shown = decoded + i64::from(offset as i32) - shown_from;
+			decoded += i64::from(duration);
+			shown
+		})
+		.collect();
+	let timing = retime(&shown, i64::try_from(ticks).map_err(|_| invalid("bad duration"))?)?;
 
-	let entries = read_u32(moov, stts.start + 12) as usize;
-	let last = stts.start + 16 + entries.checked_sub(1).ok_or_else(|| invalid("no samples"))? * STTS_ENTRY;
-	let (count, delta) = (read_u32(moov, last), read_u32(moov, last + 4));
-	let delta = u32::try_from(i64::from(delta) + extra)
-		.ok()
-		.filter(|&delta| delta > 0)
-		.ok_or_else(|| invalid("the last frame cannot have that duration"))?;
-	if count == 1 {
-		write_u32(moov, last + 4, delta);
-		return Ok(());
+	let video = Field::new(moov, &tkhd, 28, 36);
+	let video_duration = (video.get(moov) + ticks)
+		.checked_sub(segment.get(moov))
+		.ok_or_else(|| invalid("the edit is longer than its track"))?;
+	video.set(moov, video_duration)?;
+	segment.set(moov, ticks)?;
+	media_time.set(moov, u64::from(timing.shown_from))?;
+	Field::new(moov, &mdhd, 24, 32).set(moov, ticks)?;
+	let mut longest = 0;
+	for (name, trak) in children(moov, &root) {
+		if &name == b"trak" {
+			let tkhd = child(moov, &trak, b"tkhd")?;
+			longest = longest.max(Field::new(moov, &tkhd, 28, 36).get(moov));
+		}
 	}
-	write_u32(moov, last, count - 1);
-	write_u32(moov, stts.start + 12, entries as u32 + 1);
-	for parent in [&root, &trak, &mdia, &minf, &stbl, &stts] {
-		let size = read_u32(moov, parent.start) + STTS_ENTRY as u32;
-		write_u32(moov, parent.start, size);
+	Field::new(moov, &mvhd, 24, 32).set(moov, longest)?;
+
+	replace_table(moov, b"stts", &table(b"stts", &timing.durations))?;
+	replace_table(moov, b"ctts", &table(b"ctts", &timing.offsets))?;
+	replace_table(moov, b"cslg", &[])
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn presented(timing: &Timing) -> Vec<i64> {
+		let mut decoded = 0;
+		let samples = timing.durations.iter().zip(&timing.offsets);
+		samples
+			.map(|(&duration, &offset)| {
+				let shown = decoded + i64::from(offset) - i64::from(timing.shown_from);
+				decoded += i64::from(duration);
+				shown
+			})
+			.collect()
 	}
-	let added = [1u32.to_be_bytes(), delta.to_be_bytes()].concat();
-	moov.splice(last + STTS_ENTRY..last + STTS_ENTRY, added);
-	Ok(())
+
+	#[test]
+	fn the_last_presented_sample_takes_the_rest_of_the_length() {
+		let reordered = [0, 120, 40, 20, 100, 60];
+		for (length, last) in [(1000, 880), (121, 1)] {
+			let timing = retime(&reordered, length).unwrap();
+			assert_eq!(presented(&timing), reordered);
+			assert_eq!(timing.durations, [20, last, 20, 20, 40, 20]);
+			assert_eq!(timing.durations.iter().map(|&ticks| i64::from(ticks)).sum::<i64>(), length);
+		}
+		assert!(retime(&reordered, 120).is_err());
+	}
+
+	#[test]
+	fn a_failed_rewrite_leaves_the_file_as_it_was() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("video.mov");
+		let bytes = [&16u32.to_be_bytes()[..], b"mdat", &[7; 8], &8u32.to_be_bytes(), b"moov"].concat();
+		fs::write(&path, &bytes).unwrap();
+
+		assert!(set_video_duration(&path, 90000).is_err());
+		assert_eq!(fs::read(&path).unwrap(), bytes);
+		assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+	}
 }
