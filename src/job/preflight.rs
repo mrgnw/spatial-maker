@@ -9,7 +9,8 @@ use std::process::Command;
 
 const EYE_LIMIT: u64 = 8192;
 const HDR_TRANSFERS: [&str; 2] = ["smpte2084", "arib-std-b67"];
-const SAMPLE_POSITIONS: [f64; 3] = [0.0, 0.5, 0.9];
+const SAMPLE_POSITIONS: [f64; 8] = [0.0, 0.5, 0.9, 0.25, 0.75, 0.1, 0.4, 0.6];
+const INFORMATIVE_SAMPLES: usize = 3;
 const HALF: usize = 128;
 const BLOCK: usize = 16;
 const MAX_PARALLAX: usize = 8;
@@ -209,7 +210,10 @@ fn check_stereo(job: &Job, video: &Video, watch: &Watch, progress: &mut Progress
 	};
 	let mut shares = Vec::new();
 	let mut decoded = 0;
-	for (position, pct) in SAMPLE_POSITIONS.into_iter().zip([50.0, 75.0, 99.0]) {
+	for (index, position) in SAMPLE_POSITIONS.into_iter().enumerate() {
+		if shares.len() == INFORMATIVE_SAMPLES {
+			break;
+		}
 		let seconds = video.duration * position;
 		let output = watch.output(
 			Command::new("ffmpeg")
@@ -227,7 +231,7 @@ fn check_stereo(job: &Job, video: &Video, watch: &Watch, progress: &mut Progress
 				format!("cannot decode at {seconds:.3} s"),
 			));
 		}
-		progress.advance(pct);
+		progress.advance(25.0 + 9.0 * (index + 1) as f64);
 		if output.stdout.len() != width * height {
 			continue;
 		}
@@ -250,7 +254,11 @@ fn check_stereo(job: &Job, video: &Video, watch: &Watch, progress: &mut Progress
 			let detail = format!("only {median:.2} of blocks match across the two halves");
 			Err(Failure::new(Reason::NotStereo, detail))
 		}
-		_ => Ok(()),
+		Some(_) => Ok(()),
+		None => Err(Failure::new(
+			Reason::NotStereo,
+			"no sampled frame has enough detail to decide",
+		)),
 	}
 }
 
@@ -275,6 +283,17 @@ fn block(half: &[u8], x: usize, y: usize) -> impl Iterator<Item = f64> + '_ {
 		.flat_map(move |row| row[x..x + BLOCK].iter().map(|&pixel| f64::from(pixel)))
 }
 
+fn horizontal_spread(pixels: &[f64]) -> f64 {
+	let energy: f64 = pixels
+		.chunks(BLOCK)
+		.map(|row| {
+			let mean = row.iter().sum::<f64>() / BLOCK as f64;
+			row.iter().map(|pixel| (pixel - mean).powi(2)).sum::<f64>()
+		})
+		.sum();
+	(energy / pixels.len() as f64).sqrt()
+}
+
 fn matched_share(first: &[u8], second: &[u8]) -> Option<f64> {
 	let area = (BLOCK * BLOCK) as f64;
 	let last = HALF - BLOCK;
@@ -282,8 +301,7 @@ fn matched_share(first: &[u8], second: &[u8]) -> Option<f64> {
 	for y in (0..HALF).step_by(BLOCK) {
 		for x in (0..HALF).step_by(BLOCK) {
 			let pixels: Vec<f64> = block(first, x, y).collect();
-			let mean = pixels.iter().sum::<f64>() / area;
-			let spread = (pixels.iter().map(|pixel| (pixel - mean).powi(2)).sum::<f64>() / area).sqrt();
+			let spread = horizontal_spread(&pixels);
 			if spread < MIN_BLOCK_DETAIL {
 				continue;
 			}
