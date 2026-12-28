@@ -1,3 +1,4 @@
+use crate::decode::FrameTime;
 use crate::error::{SpatialError, SpatialResult};
 use crate::fov::DEFAULT_HORIZONTAL_FOV_DEGREES;
 use image::DynamicImage;
@@ -11,7 +12,6 @@ extern "C" {
         audio_source_path: *const c_char,
         width: i32,
         height: i32,
-        fps: f64,
         pixel_format: i32,
         projection: i32,
         color_primaries: i32,
@@ -28,6 +28,8 @@ extern "C" {
         writer: *mut c_void,
         left: *const u8,
         right: *const u8,
+        time_value: i64,
+        time_scale: i32,
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
@@ -137,7 +139,6 @@ impl ColorTags {
 pub struct VideoFormat {
     pub width: u32,
     pub height: u32,
-    pub fps: f64,
     pub pixel_format: PixelFormat,
     pub projection: Projection,
     pub color: ColorTags,
@@ -171,7 +172,7 @@ impl SpatialVideoWriter {
         format: &VideoFormat,
         metadata: &SpatialMetadata,
     ) -> SpatialResult<Self> {
-        assert!(format.width > 0 && format.height > 0 && format.fps > 0.0);
+        assert!(format.width > 0 && format.height > 0);
         let odd_size = format.width % 2 != 0 || format.height % 2 != 0;
         if format.pixel_format != PixelFormat::Rgb8 && odd_size {
             return Err(SpatialError::Other(format!(
@@ -204,7 +205,6 @@ impl SpatialVideoWriter {
                 audio.as_ref().map_or(std::ptr::null(), |a| a.as_ptr()),
                 format.width as i32,
                 format.height as i32,
-                format.fps,
                 format.pixel_format as i32,
                 format.projection as i32,
                 format.color.primaries as i32,
@@ -233,16 +233,21 @@ impl SpatialVideoWriter {
         })
     }
 
-    pub fn append(&mut self, left: &DynamicImage, right: &DynamicImage) -> SpatialResult<()> {
+    pub fn append(
+        &mut self,
+        left: &DynamicImage,
+        right: &DynamicImage,
+        time: FrameTime,
+    ) -> SpatialResult<()> {
         assert_eq!(self.format.pixel_format, PixelFormat::Rgb8);
         let left = left.to_rgb8();
         let right = right.to_rgb8();
         assert_eq!(left.dimensions(), (self.format.width, self.format.height));
         assert_eq!(right.dimensions(), (self.format.width, self.format.height));
-        self.append_raw(&left, &right)
+        self.append_raw(&left, &right, time)
     }
 
-    pub fn append_raw(&mut self, left: &[u8], right: &[u8]) -> SpatialResult<()> {
+    pub fn append_raw(&mut self, left: &[u8], right: &[u8], time: FrameTime) -> SpatialResult<()> {
         let VideoFormat {
             width,
             height,
@@ -251,12 +256,20 @@ impl SpatialVideoWriter {
         } = self.format;
         assert_eq!(left.len(), pixel_format.frame_bytes(width, height));
         assert_eq!(right.len(), pixel_format.frame_bytes(width, height));
+        let (Some(time_value), Ok(time_scale @ 1..)) = (
+            time.pts.checked_mul(i64::from(time.timebase_num)),
+            i32::try_from(time.timebase_den),
+        ) else {
+            return Err(SpatialError::Other(format!("unusable frame time {time:?}")));
+        };
         let mut cause = [0 as c_char; ERROR_CAPACITY];
         let status = unsafe {
             spatial_writer_append(
                 self.writer,
                 left.as_ptr(),
                 right.as_ptr(),
+                time_value,
+                time_scale,
                 cause.as_mut_ptr(),
                 ERROR_CAPACITY,
             )

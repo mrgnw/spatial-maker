@@ -1,6 +1,7 @@
 #![cfg(all(target_os = "macos", feature = "coreml"))]
 
 use serde_json::Value;
+use spatial_maker::decode::FrameTime;
 use spatial_maker::spatial_video::{
     ColorTags, PixelFormat, Projection, SpatialMetadata, SpatialVideoWriter, VideoFormat,
 };
@@ -49,10 +50,17 @@ fn format(pixel_format: PixelFormat) -> VideoFormat {
     VideoFormat {
         width: WIDTH,
         height: HEIGHT,
-        fps: 30.0,
         pixel_format,
         projection: Projection::Rectilinear,
         color: ColorTags::BT709,
+    }
+}
+
+fn at(index: usize) -> FrameTime {
+    FrameTime {
+        pts: index as i64,
+        timebase_num: 1,
+        timebase_den: 30,
     }
 }
 
@@ -119,8 +127,8 @@ fn write_yuv_with(path: &Path, format: &VideoFormat, metadata: &SpatialMetadata)
     let eyes = [eye_samples(200, 401, 602), eye_samples(501, 602, 401)]
         .map(|samples| to_bytes(&samples, format.pixel_format));
     let mut writer = SpatialVideoWriter::new(path, None, format, metadata).unwrap();
-    for _ in 0..FRAMES {
-        writer.append_raw(&eyes[0], &eyes[1]).unwrap();
+    for index in 0..FRAMES {
+        writer.append_raw(&eyes[0], &eyes[1], at(index)).unwrap();
     }
     writer.finish().unwrap();
     eyes
@@ -381,11 +389,12 @@ fn hdr_side_by_side_source_keeps_color_depth_and_eyes() {
     };
     let mut writer = SpatialVideoWriter::new(&path, None, &format, &with_fov(Some(180.0))).unwrap();
     let frame_bytes = PixelFormat::P010.frame_bytes(WIDTH, HEIGHT);
-    for (left, right) in eyes[0]
+    for (index, (left, right)) in eyes[0]
         .chunks_exact(frame_bytes)
         .zip(eyes[1].chunks_exact(frame_bytes))
+        .enumerate()
     {
-        writer.append_raw(left, right).unwrap();
+        writer.append_raw(left, right, at(index)).unwrap();
     }
     writer.finish().unwrap();
 
@@ -508,9 +517,9 @@ fn rgb_input_writes_bt709_and_refuses_other_matrices() {
     };
     let mut writer =
         SpatialVideoWriter::new(&path, None, &rgb, &SpatialMetadata::default()).unwrap();
-    for _ in 0..FRAMES {
+    for index in 0..FRAMES {
         writer
-            .append(&eye([200, 30, 40]), &eye([40, 200, 30]))
+            .append(&eye([200, 30, 40]), &eye([40, 200, 30]), at(index))
             .unwrap();
     }
     writer.finish().unwrap();
@@ -577,8 +586,8 @@ fn audio_is_written_next_to_the_video() {
     let eye = to_bytes(&eye_samples(200, 401, 602), PixelFormat::P010);
     let mut writer =
         SpatialVideoWriter::new(&path, Some(&audio), &format, &SpatialMetadata::default()).unwrap();
-    for _ in 0..15 {
-        writer.append_raw(&eye, &eye).unwrap();
+    for index in 0..15 {
+        writer.append_raw(&eye, &eye, at(index)).unwrap();
     }
     writer.finish().unwrap();
     let probed = run(
@@ -670,4 +679,75 @@ fn writers_failing_together_keep_their_own_causes() {
 	assert!(!missing_error.contains("no audio track"), "{missing_error}");
 	assert!(audio_error.contains("no audio track"), "{audio_error}");
 	assert!(!audio_error.contains("startWriting"), "{audio_error}");
+}
+
+fn frame_seconds(path: &Path) -> Vec<f64> {
+	let times = run(
+		"ffprobe",
+		&[
+			"-v",
+			"error",
+			"-select_streams",
+			"v:0",
+			"-show_entries",
+			"frame=pts_time",
+			"-of",
+			"default=nw=1:nk=1",
+			path.to_str().unwrap(),
+		],
+	);
+	String::from_utf8(times)
+		.unwrap()
+		.split_whitespace()
+		.map(|time| time.parse().unwrap())
+		.collect()
+}
+
+#[test]
+fn frame_times_come_from_the_caller() {
+	let dir = tempfile::tempdir().unwrap();
+	let format = format(PixelFormat::Nv12);
+	let eye = to_bytes(&eye_samples(200, 401, 602), PixelFormat::Nv12);
+	for (name, pts, timebase_num, timebase_den) in [
+		("vfr", [0, 3000, 3750, 12000, 12001 * 3, 90000], 1, 90000),
+		("late", [450_000, 453_003, 456_006, 465_000, 468_003, 900_000], 1, 90000),
+		("negative", [-2002, -1001, 0, 1001, 4004, 5005], 1, 30000),
+		("ntsc", [0, 1, 2, 5, 6, 40], 1001, 60000),
+	] {
+		let path = output_path(&dir, &format!("times-{name}.mov"));
+		let times = pts.map(|pts| FrameTime {
+			pts,
+			timebase_num,
+			timebase_den,
+		});
+		let mut writer =
+			SpatialVideoWriter::new(&path, None, &format, &SpatialMetadata::default()).unwrap();
+		for time in times {
+			writer.append_raw(&eye, &eye, time).unwrap();
+		}
+		writer.finish().unwrap();
+
+		let written = frame_seconds(&path);
+		assert_eq!(written.len(), times.len(), "{name}");
+		for (frame, time) in written.iter().zip(times) {
+			let expected = time.seconds() - times[0].seconds();
+			let error = (frame - written[0] - expected).abs();
+			assert!(error <= 0.001, "{name}: {written:?}");
+		}
+	}
+}
+
+#[test]
+fn a_time_that_does_not_advance_is_rejected() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().join("repeat.mov");
+	let eye = to_bytes(&eye_samples(200, 401, 602), PixelFormat::Nv12);
+	let mut writer =
+		SpatialVideoWriter::new(&path, None, &format(PixelFormat::Nv12), &SpatialMetadata::default())
+			.unwrap();
+	writer.append_raw(&eye, &eye, at(1)).unwrap();
+	for index in [1, 0] {
+		let error = writer.append_raw(&eye, &eye, at(index)).unwrap_err();
+		assert!(error.to_string().contains("is not after"), "{error}");
+	}
 }

@@ -13,22 +13,21 @@ final class SpatialVideoWriter {
 	let adaptor: AVAssetWriterInputTaggedPixelBufferGroupAdaptor
 	let width: Int
 	let height: Int
-	let fps: Double
 	let pixelFormat: InputPixelFormat
 	var frameIndex: Int64 = 0
+	var lastTime: CMTime?
 	var audio: AudioPassthrough?
 
 	init(
-		outputURL: URL, audioSourceURL: URL?, width: Int, height: Int, fps: Double,
+		outputURL: URL, audioSourceURL: URL?, width: Int, height: Int,
 		pixelFormat: InputPixelFormat, projection: Projection, color: ColorTags, spatial: SpatialMetadata
 	) throws {
-		precondition(width > 0 && height > 0 && fps > 0)
+		precondition(width > 0 && height > 0)
 		precondition(pixelFormat == .rgb8 || (width % 2 == 0 && height % 2 == 0))
 		try? FileManager.default.removeItem(at: outputURL)
 		writer = try AVAssetWriter(outputURL: outputURL, fileType: .mov)
 		self.width = width
 		self.height = height
-		self.fps = fps
 		self.pixelFormat = pixelFormat
 
 		var compression = try spatial.compressionProperties(projection: projection)
@@ -60,26 +59,35 @@ final class SpatialVideoWriter {
 		}
 
 		guard writer.startWriting() else { throw WriterError.setup("startWriting: \(String(describing: writer.error))") }
-		writer.startSession(atSourceTime: .zero)
-		audio?.start()
 	}
 
-	func append(left: UnsafePointer<UInt8>, right: UnsafePointer<UInt8>) throws {
+	func append(left: UnsafePointer<UInt8>, right: UnsafePointer<UInt8>, time: CMTime) throws {
+		if let lastTime, time <= lastTime {
+			throw WriterError.append("frame \(frameIndex): time \(time.seconds) s is not after \(lastTime.seconds) s")
+		}
 		let leftBuffer = try pixelBuffer(frame: left)
 		let rightBuffer = try pixelBuffer(frame: right)
 		let tagged = [
 			CMTaggedBuffer(tags: [.stereoView(.leftEye), .videoLayerID(0)], pixelBuffer: leftBuffer),
 			CMTaggedBuffer(tags: [.stereoView(.rightEye), .videoLayerID(1)], pixelBuffer: rightBuffer),
 		]
+		if lastTime == nil {
+			writer.startSession(atSourceTime: time)
+			audio?.start()
+		}
 		try waitUntilReady()
-		let time = CMTime(seconds: Double(frameIndex) / fps, preferredTimescale: 90000)
 		guard adaptor.appendTaggedBuffers(tagged, withPresentationTime: time) else {
 			throw WriterError.append("frame \(frameIndex): \(String(describing: writer.error))")
 		}
 		frameIndex += 1
+		lastTime = time
 	}
 
 	func finish() throws {
+		guard lastTime != nil else {
+			writer.cancelWriting()
+			throw WriterError.finish("no frames were appended")
+		}
 		videoInput.markAsFinished()
 		audio?.waitUntilDone()
 		let done = DispatchSemaphore(value: 0)
@@ -329,7 +337,6 @@ public func spatialWriterCreate(
 	_ audioSourcePathPtr: UnsafePointer<CChar>?,
 	_ width: Int32,
 	_ height: Int32,
-	_ fps: Double,
 	_ pixelFormatCode: Int32,
 	_ projectionCode: Int32,
 	_ colorPrimaries: Int32,
@@ -369,7 +376,7 @@ public func spatialWriterCreate(
 		do {
 			let writer = try SpatialVideoWriter(
 				outputURL: outputURL, audioSourceURL: audioURL,
-				width: Int(width), height: Int(height), fps: fps,
+				width: Int(width), height: Int(height),
 				pixelFormat: pixelFormat, projection: projection,
 				color: ColorTags(
 					primaries: colorPrimaries, transfer: colorTransfer, matrix: colorMatrix, fullRange: colorFullRange
@@ -389,6 +396,8 @@ public func spatialWriterAppend(
 	_ writerPtr: UnsafeMutableRawPointer,
 	_ left: UnsafePointer<UInt8>,
 	_ right: UnsafePointer<UInt8>,
+	_ timeValue: Int64,
+	_ timeScale: Int32,
 	_ errorBuffer: UnsafeMutablePointer<CChar>,
 	_ errorCapacity: Int
 ) -> Int32 {
@@ -399,7 +408,7 @@ public func spatialWriterAppend(
 	let writer = Unmanaged<SpatialVideoWriter>.fromOpaque(writerPtr).takeUnretainedValue()
 	return autoreleasepool {
 		do {
-			try writer.append(left: left, right: right)
+			try writer.append(left: left, right: right, time: CMTime(value: timeValue, timescale: timeScale))
 			return 0
 		} catch {
 			writeError("\(error)", into: errorBuffer, capacity: errorCapacity)
