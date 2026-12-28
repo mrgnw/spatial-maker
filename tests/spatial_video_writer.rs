@@ -265,10 +265,30 @@ fn unknown_field_of_view_is_left_out() {
 }
 
 #[test]
+fn fisheye_without_field_of_view_writes_no_field_of_view() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = output_path(&dir, "fisheye-no-fov.mov");
+	let format = VideoFormat {
+		projection: Projection::Fisheye,
+		..format(PixelFormat::P010)
+	};
+	write_yuv_with(&path, &format, &with_fov(None));
+	let stream = probe(&path);
+	assert_two_views(&stream);
+	assert_eq!(
+		side_data(&stream, "Spherical Mapping")["projection"],
+		"fisheye"
+	);
+	assert_eq!(
+		side_data(&stream, "Stereo 3D")["horizontal_field_of_view"],
+		"0/1"
+	);
+}
+
+#[test]
 fn unusable_field_of_view_is_rejected() {
     let dir = tempfile::tempdir().unwrap();
     for (projection, fov) in [
-        (Projection::Fisheye, None),
         (Projection::Rectilinear, Some(0.0)),
         (Projection::Equirectangular, Some(361.0)),
         (Projection::Rectilinear, Some(f64::NAN)),
