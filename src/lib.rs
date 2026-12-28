@@ -8,6 +8,7 @@ pub mod job;
 pub mod model;
 pub mod output;
 pub mod fov;
+mod stall;
 pub mod stereo;
 pub mod video;
 
