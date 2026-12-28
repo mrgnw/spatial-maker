@@ -26,6 +26,8 @@ pub enum Reason {
 	SourceUnavailable,
 	Stalled,
 	ToolUnavailable,
+	UnexpectedMultiviewFormat,
+	UnexpectedProjection,
 	UnsupportedContract,
 	UnsupportedEyeDimensions,
 	UnsupportedMode,
@@ -75,7 +77,7 @@ impl Event {
 	}
 }
 
-pub fn emit(event: &Event) {
+pub fn emit(event: &impl Serialize) {
 	let line = serde_json::to_string(event).expect("events always serialize");
 	let mut stdout = std::io::stdout().lock();
 	if let Err(error) = writeln!(stdout, "{line}").and_then(|()| stdout.flush()) {
@@ -84,7 +86,7 @@ pub fn emit(event: &Event) {
 }
 
 pub struct Progress {
-	phase: Phase,
+	phase: Option<Phase>,
 	pct: f64,
 	written: Instant,
 }
@@ -97,7 +99,15 @@ impl Progress {
 			fps: None,
 		});
 		Self {
-			phase,
+			phase: Some(phase),
+			pct: 0.0,
+			written: Instant::now(),
+		}
+	}
+
+	pub fn silent() -> Self {
+		Self {
+			phase: None,
 			pct: 0.0,
 			written: Instant::now(),
 		}
@@ -118,11 +128,13 @@ impl Progress {
 	}
 
 	fn write(&mut self) {
-		emit(&Event::Progress {
-			phase: self.phase,
-			pct: self.pct,
-			fps: None,
-		});
+		if let Some(phase) = self.phase {
+			emit(&Event::Progress {
+				phase,
+				pct: self.pct,
+				fps: None,
+			});
+		}
 		self.written = Instant::now();
 	}
 }

@@ -2,6 +2,7 @@ mod events;
 mod preflight;
 mod process;
 mod spec;
+mod verify;
 
 use events::{emit, Event, Failure, Phase, Progress, Reason};
 use process::Watch;
@@ -9,6 +10,7 @@ use spec::Job;
 use std::convert::Infallible;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
+pub use verify::run as verify;
 
 pub const CONTRACT: u32 = 1;
 

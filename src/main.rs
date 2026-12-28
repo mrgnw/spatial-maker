@@ -94,6 +94,17 @@ enum Commands {
 		#[command(subcommand)]
 		action: JobAction,
 	},
+	/// Read back what a spatial video holds, as one line of JSON
+	Verify {
+		file: PathBuf,
+		#[arg(long, required = true)]
+		json: bool,
+		#[arg(long, value_parser = ["rectilinear", "half_equirect", "equirect", "fisheye"])]
+		projection: Option<String>,
+		/// Horizontal field of view in degrees
+		#[arg(long, requires = "projection", value_parser = degrees)]
+		hfov: Option<f64>,
+	},
 }
 
 #[derive(Subcommand)]
@@ -106,6 +117,13 @@ enum JobAction {
 enum SelfAction {
 	/// Download and install the latest release
 	Update,
+}
+
+fn degrees(text: &str) -> Result<f64, String> {
+	text.parse()
+		.ok()
+		.filter(|degrees| *degrees > 0.0 && *degrees <= 360.0)
+		.ok_or_else(|| "expected degrees above 0 and at most 360".into())
 }
 
 fn detect_media_type(path: &PathBuf) -> MediaType {
@@ -158,6 +176,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 			Ok(())
 		}
 		Some(Commands::Job { action: JobAction::Run { job } }) => std::process::exit(job::run(job)),
+		Some(Commands::Verify {
+			file,
+			projection,
+			hfov,
+			..
+		}) => std::process::exit(job::verify(file, projection.as_deref(), *hfov)),
 		_ => convert(cli),
 	}
 }
