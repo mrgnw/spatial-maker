@@ -72,6 +72,7 @@ ort = { version = "2.0.0-rc.15", features = ["half", "download-binaries"], optio
 jxl-oxide = { version = "0.12", optional = true }
 libheif-rs = { version = "3.0", optional = true }
 kamadak-exif = "0.6.1"
+signal-hook = "0.3"
 
 [dependencies.clap]
 version = "4"

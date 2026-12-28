@@ -1,0 +1,290 @@
+use super::events::{Failure, Progress, Reason};
+use super::process::Watch;
+use super::spec::{Fullness, Job, Packing};
+use serde_json::Value;
+use std::fs::{self, File, OpenOptions};
+use std::io::ErrorKind;
+use std::os::unix::fs::MetadataExt;
+use std::process::Command;
+
+const EYE_LIMIT: u64 = 8192;
+const HDR_TRANSFERS: [&str; 2] = ["smpte2084", "arib-std-b67"];
+const SAMPLE_POSITIONS: [f64; 3] = [0.0, 0.5, 0.9];
+const HALF: usize = 128;
+const BLOCK: usize = 16;
+const MAX_PARALLAX: usize = 8;
+const MAX_VERTICAL_OFFSET: usize = 1;
+const MIN_BLOCK_DETAIL: f64 = 4.0;
+const MIN_TEXTURED_BLOCKS: usize = 4;
+const MATCH_ERROR: f64 = 0.4;
+const MIN_MATCHED_SHARE: f64 = 0.15;
+
+struct Video {
+	stream: u64,
+	duration: f64,
+}
+
+pub fn check(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<(), Failure> {
+	check_paths(job)?;
+	std::env::set_var("TMPDIR", &job.work_dir);
+	let video = probe(job, watch)?;
+	progress.advance(25.0);
+	check_stereo(job, &video, watch, progress)
+}
+
+fn check_paths(job: &Job) -> Result<(), Failure> {
+	let bad_job = |detail: String| Failure::new(Reason::BadJob, detail);
+	let unavailable = |detail: String| Failure::new(Reason::SourceUnavailable, detail);
+
+	let source = fs::metadata(&job.source).map_err(|error| unavailable(format!("source: {error}")))?;
+	if !source.is_file() {
+		return Err(unavailable("source: not a regular file".into()));
+	}
+	File::open(&job.source).map_err(|error| unavailable(format!("source: {error}")))?;
+
+	let work_dir = fs::metadata(&job.work_dir).map_err(|error| bad_job(format!("work_dir: {error}")))?;
+	if !work_dir.is_dir() {
+		return Err(bad_job("work_dir: not a directory".into()));
+	}
+	let real_source =
+		fs::canonicalize(&job.source).map_err(|error| unavailable(format!("source: {error}")))?;
+	let real_work_dir =
+		fs::canonicalize(&job.work_dir).map_err(|error| bad_job(format!("work_dir: {error}")))?;
+	if real_source.starts_with(real_work_dir) {
+		return Err(bad_job("source: inside work_dir".into()));
+	}
+
+	if !job.output.as_os_str().to_string_lossy().ends_with(".mov") {
+		return Err(bad_job("output: does not end in .mov".into()));
+	}
+	match fs::symlink_metadata(&job.output) {
+		Ok(output) if (output.dev(), output.ino()) == (source.dev(), source.ino()) => {
+			return Err(bad_job("output: is the source".into()));
+		}
+		Ok(_) => return Err(Failure::new(Reason::OutputExists, "output exists")),
+		Err(error) if error.kind() == ErrorKind::NotFound => {}
+		Err(error) => return Err(bad_job(format!("output: {error}"))),
+	}
+	let parent = job.output.parent().expect("an absolute .mov path has a parent");
+	let parent = fs::metadata(parent).map_err(|error| bad_job(format!("output parent: {error}")))?;
+	if !parent.is_dir() || parent.dev() != work_dir.dev() {
+		return Err(bad_job(
+			"output: parent is not a directory on the work_dir filesystem".into(),
+		));
+	}
+
+	check_writable(job)
+}
+
+fn check_writable(job: &Job) -> Result<(), Failure> {
+	let trial = job.work_dir.join(format!("sm-write-test-{}", std::process::id()));
+	OpenOptions::new()
+		.write(true)
+		.create_new(true)
+		.open(&trial)
+		.and_then(|_| fs::remove_file(&trial))
+		.map_err(|error| {
+			let reason = match error.kind() {
+				ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Reason::BadJob,
+				_ => Reason::FilesystemError,
+			};
+			Failure::new(reason, format!("work_dir: {error}"))
+		})
+}
+
+fn probe(job: &Job, watch: &Watch) -> Result<Video, Failure> {
+	let invalid = |detail: &str| Failure::new(Reason::InvalidProbeOutput, detail);
+	let output = watch.output(
+		Command::new("ffprobe")
+			.args([
+				"-v",
+				"error",
+				"-show_streams",
+				"-show_format",
+				"-show_pixel_formats",
+				"-of",
+				"json",
+			])
+			.arg(&job.source),
+	)?;
+	if !output.status.success() {
+		return Err(invalid("ffprobe cannot read the source"));
+	}
+	let probe: Value =
+		serde_json::from_slice(&output.stdout).map_err(|_| invalid("ffprobe wrote invalid JSON"))?;
+	let stream = probe["streams"]
+		.as_array()
+		.ok_or_else(|| invalid("no stream list"))?
+		.iter()
+		.find(|stream| stream["codec_type"] == "video" && stream["disposition"]["attached_pic"] != 1)
+		.ok_or_else(|| Failure::new(Reason::VideoMissing, "no video stream"))?;
+
+	if stream["codec_name"] == "hevc" && has_two_views(&stream["view_ids_available"]) {
+		return Err(Failure::new(
+			Reason::AlreadyMultiview,
+			"source has two HEVC views",
+		));
+	}
+
+	let (Some(index), Some(mut width), Some(mut height), Some(pixel_format)) = (
+		stream["index"].as_u64(),
+		stream["width"].as_u64().filter(|width| *width > 0),
+		stream["height"].as_u64().filter(|height| *height > 0),
+		stream["pix_fmt"].as_str(),
+	) else {
+		return Err(invalid("video size or pixel format is unknown"));
+	};
+	let bit_depth = probe["pixel_formats"]
+		.as_array()
+		.and_then(|formats| formats.iter().find(|format| format["name"] == pixel_format))
+		.and_then(|format| format["components"][0]["bit_depth"].as_u64())
+		.ok_or_else(|| invalid("bit depth is unknown"))?;
+	let transfer = stream["color_transfer"].as_str().unwrap_or_default();
+	if bit_depth > 10 || HDR_TRANSFERS.contains(&transfer) {
+		let detail = format!("{bit_depth}-bit, transfer {transfer}");
+		return Err(Failure::new(Reason::UnsupportedVideoProperties, detail));
+	}
+
+	let rotation = stream["side_data_list"]
+		.as_array()
+		.and_then(|list| list.iter().find_map(|data| data["rotation"].as_i64()))
+		.unwrap_or(0);
+	if rotation.rem_euclid(180) == 90 {
+		std::mem::swap(&mut width, &mut height);
+	}
+	check_eye_size(job, width, height)?;
+
+	let duration = probe["format"]["duration"]
+		.as_str()
+		.and_then(|text| text.parse().ok())
+		.unwrap_or(0.0);
+	Ok(Video {
+		stream: index,
+		duration,
+	})
+}
+
+fn has_two_views(view_ids: &Value) -> bool {
+	view_ids
+		.as_str()
+		.and_then(|ids| ids.split_once(','))
+		.is_some_and(|(first, second)| first != second)
+}
+
+fn check_eye_size(job: &Job, width: u64, height: u64) -> Result<(), Failure> {
+	let (packed, other) = match job.packing {
+		Packing::SideBySide => (width, height),
+		Packing::TopBottom => (height, width),
+	};
+	let (eye_width, eye_height) = match (job.fullness, job.packing) {
+		(Fullness::Half, _) => (width, height),
+		(Fullness::Full, Packing::SideBySide) => (width / 2, height),
+		(Fullness::Full, Packing::TopBottom) => (width, height / 2),
+	};
+	if packed % 4 != 0 || other % 2 != 0 || eye_width > EYE_LIMIT || eye_height > EYE_LIMIT {
+		let detail = format!("frame {width}x{height}, eye {eye_width}x{eye_height}");
+		return Err(Failure::new(Reason::UnsupportedEyeDimensions, detail));
+	}
+	Ok(())
+}
+
+fn check_stereo(job: &Job, video: &Video, watch: &Watch, progress: &mut Progress) -> Result<(), Failure> {
+	let (width, height) = match job.packing {
+		Packing::SideBySide => (HALF * 2, HALF),
+		Packing::TopBottom => (HALF, HALF * 2),
+	};
+	let mut shares = Vec::new();
+	let mut decoded = 0;
+	for (position, pct) in SAMPLE_POSITIONS.into_iter().zip([50.0, 75.0, 99.0]) {
+		let seconds = video.duration * position;
+		let output = watch.output(
+			Command::new("ffmpeg")
+				.args(["-nostdin", "-v", "error", "-hwaccel", "videotoolbox"])
+				.args(["-ss", &format!("{seconds:.3}"), "-i"])
+				.arg(&job.source)
+				.args(["-map", &format!("0:{}", video.stream), "-frames:v", "1"])
+				.args(["-vf", &format!("scale={width}:{height}:flags=area,format=gray")])
+				.args(["-f", "rawvideo", "pipe:1"]),
+		)?;
+		if !output.status.success() {
+			return Err(Failure::new(
+				Reason::InvalidProbeOutput,
+				format!("cannot decode at {seconds:.3} s"),
+			));
+		}
+		progress.advance(pct);
+		if output.stdout.len() != width * height {
+			continue;
+		}
+		decoded += 1;
+		let [first, second] = halves(&output.stdout, job.packing);
+		if let Some(share) = matched_share(&first, &second) {
+			eprintln!("preflight: {share:.2} of blocks match across halves at {seconds:.3} s");
+			shares.push(share);
+		}
+	}
+	if decoded == 0 {
+		return Err(Failure::new(
+			Reason::InvalidProbeOutput,
+			"no frame can be decoded",
+		));
+	}
+	shares.sort_by(f64::total_cmp);
+	match shares.get(shares.len() / 2) {
+		Some(&median) if median < MIN_MATCHED_SHARE => {
+			let detail = format!("only {median:.2} of blocks match across the two halves");
+			Err(Failure::new(Reason::NotStereo, detail))
+		}
+		_ => Ok(()),
+	}
+}
+
+fn halves(frame: &[u8], packing: Packing) -> [Vec<u8>; 2] {
+	match packing {
+		Packing::TopBottom => {
+			let (top, bottom) = frame.split_at(HALF * HALF);
+			[top.to_vec(), bottom.to_vec()]
+		}
+		Packing::SideBySide => [0, HALF].map(|left| {
+			frame
+				.chunks(HALF * 2)
+				.flat_map(|row| row[left..left + HALF].to_vec())
+				.collect()
+		}),
+	}
+}
+
+fn block(half: &[u8], x: usize, y: usize) -> impl Iterator<Item = f64> + '_ {
+	half[y * HALF..(y + BLOCK) * HALF]
+		.chunks(HALF)
+		.flat_map(move |row| row[x..x + BLOCK].iter().map(|&pixel| f64::from(pixel)))
+}
+
+fn matched_share(first: &[u8], second: &[u8]) -> Option<f64> {
+	let area = (BLOCK * BLOCK) as f64;
+	let last = HALF - BLOCK;
+	let (mut textured, mut matched) = (0, 0);
+	for y in (0..HALF).step_by(BLOCK) {
+		for x in (0..HALF).step_by(BLOCK) {
+			let pixels: Vec<f64> = block(first, x, y).collect();
+			let mean = pixels.iter().sum::<f64>() / area;
+			let spread = (pixels.iter().map(|pixel| (pixel - mean).powi(2)).sum::<f64>() / area).sqrt();
+			if spread < MIN_BLOCK_DETAIL {
+				continue;
+			}
+			textured += 1;
+			let rows = y.saturating_sub(MAX_VERTICAL_OFFSET)..=(y + MAX_VERTICAL_OFFSET).min(last);
+			let found = rows.into_iter().any(|row| {
+				(x.saturating_sub(MAX_PARALLAX)..=(x + MAX_PARALLAX).min(last)).any(|column| {
+					let difference: f64 = block(second, column, row)
+						.zip(&pixels)
+						.map(|(a, b)| (a - b).abs())
+						.sum();
+					difference / area < MATCH_ERROR * spread
+				})
+			});
+			matched += usize::from(found);
+		}
+	}
+	(textured >= MIN_TEXTURED_BLOCKS).then(|| matched as f64 / textured as f64)
+}

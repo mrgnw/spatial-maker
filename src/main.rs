@@ -4,7 +4,7 @@ use spatial_maker::{
 	OutputOptions, OutputType, SpatialConfig, VideoProgress,
 	needs_stereo, parse_output_types,
 	tui::{self, AppState, FileStatus, MediaType},
-	load_image, model, generate_stereo_pair_with_progress,
+	job, load_image, model, generate_stereo_pair_with_progress,
 	comfort_disparity_adjustment, needs_depth, depth_formats, save_depth_map, load_depth_map, save_stereo_image, spatial_photo_path,
 	CoreMLDepthEstimator,
 };
@@ -87,6 +87,19 @@ enum Commands {
 		#[command(subcommand)]
 		action: SelfAction,
 	},
+	/// Print the job contract version
+	Contract,
+	/// Run encode jobs described by a JSON file
+	Job {
+		#[command(subcommand)]
+		action: JobAction,
+	},
+}
+
+#[derive(Subcommand)]
+enum JobAction {
+	/// Run one job, writing JSON events to stdout
+	Run { job: PathBuf },
 }
 
 #[derive(Subcommand)]
@@ -136,10 +149,21 @@ enum TuiEvent {
 	AllDone,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
 	let cli = Cli::parse();
 
+	match &cli.command {
+		Some(Commands::Contract) => {
+			println!("{}", job::contract_line());
+			Ok(())
+		}
+		Some(Commands::Job { action: JobAction::Run { job } }) => std::process::exit(job::run(job)),
+		_ => convert(cli),
+	}
+}
+
+#[tokio::main]
+async fn convert(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 	if let Some(Commands::Self_ { action: SelfAction::Update }) = cli.command {
 		return self_update().await;
 	}
