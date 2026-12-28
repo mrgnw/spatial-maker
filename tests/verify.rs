@@ -1,6 +1,7 @@
 #![cfg(all(target_os = "macos", feature = "coreml"))]
 
 use serde_json::{json, Value};
+use spatial_maker::decode::FrameTime;
 use spatial_maker::spatial_video::{
 	ColorTags, PixelFormat, Projection, SpatialMetadata, SpatialVideoWriter, VideoFormat,
 };
@@ -25,7 +26,6 @@ fn spatial_clip(dir: &Path) -> PathBuf {
 	let format = VideoFormat {
 		width: 320,
 		height: 240,
-		fps: 30.0,
 		pixel_format: PixelFormat::Nv12,
 		projection: Projection::HalfEquirectangular,
 		color: ColorTags::BT709,
@@ -36,8 +36,9 @@ fn spatial_clip(dir: &Path) -> PathBuf {
 	};
 	let eye = vec![128; PixelFormat::Nv12.frame_bytes(320, 240)];
 	let mut writer = SpatialVideoWriter::new(&path, None, &format, &metadata).unwrap();
-	for _ in 0..6 {
-		writer.append_raw(&eye, &eye).unwrap();
+	for pts in 0..6 {
+		let time = FrameTime { pts, timebase_num: 1, timebase_den: 30 };
+		writer.append_raw(&eye, &eye, time).unwrap();
 	}
 	writer.finish().unwrap();
 	path
