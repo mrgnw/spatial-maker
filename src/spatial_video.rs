@@ -170,11 +170,6 @@ impl SpatialVideoWriter {
                     "Horizontal field of view must be above 0 and at most 360 degrees, got {degrees}"
                 )));
             }
-            None if format.projection == Projection::Fisheye => {
-                return Err(SpatialError::Other(
-                    "Fisheye video needs a horizontal field of view".to_string(),
-                ));
-            }
             _ => {}
         }
         assert!((-1.0..=1.0).contains(&metadata.disparity_adjustment));
