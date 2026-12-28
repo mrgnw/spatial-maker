@@ -356,11 +356,28 @@ fn samples_stay_inside_a_video_shorter_than_its_audio() {
 }
 
 #[test]
-fn a_working_child_is_not_stalled_and_progress_keeps_coming() {
+fn a_busy_child_that_advances_nothing_stalls_the_job() {
 	let sandbox = Sandbox::new();
 	let path = sandbox.fake_tool(
 		"ffprobe",
-		"exec perl -e 'my $end = time + 7; 1 while time < $end; exit 1'",
+		"exec perl -e 'my $end = time + 6; 1 while time < $end; exit 1'",
+	);
+	let mut job = sandbox.job(&sandbox.stereo_clip());
+	job["limits"]["stall_seconds"] = json!(1);
+	let output = sandbox
+		.command(&job.to_string())
+		.env("PATH", path)
+		.output()
+		.unwrap();
+	assert_fails(&result_of(&output), "stalled", "1 s");
+}
+
+#[test]
+fn decoded_frames_hold_off_the_stall_and_keep_progress_coming() {
+	let sandbox = Sandbox::new();
+	let path = sandbox.fake_tool(
+		"ffmpeg",
+		"n=0; while [ $n -lt 14 ]; do echo \"[Parsed_showinfo_0 @ 0x1] [info] n: $n\" >&2; n=$((n+1)); sleep 0.5; done; exit 1",
 	);
 	let mut job = sandbox.job(&sandbox.stereo_clip());
 	job["limits"]["stall_seconds"] = json!(2);
@@ -379,7 +396,7 @@ fn a_working_child_is_not_stalled_and_progress_keeps_coming() {
 		result = serde_json::from_str(&line.unwrap()).unwrap();
 	}
 	child.wait().unwrap();
-	assert_fails(&result, "invalid_probe_output", "ffprobe");
+	assert_fails(&result, "invalid_probe_output", "cannot decode");
 	assert!(longest_gap < Duration::from_secs(5), "{longest_gap:?}");
 }
 
