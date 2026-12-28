@@ -12,12 +12,38 @@ extern "C" {
         width: i32,
         height: i32,
         fps: f64,
+        pixel_format: i32,
         baseline_micrometers: u32,
         horizontal_fov_millidegrees: u32,
         disparity_adjustment: i32,
     ) -> *mut c_void;
     fn spatial_writer_append(writer: *mut c_void, left: *const u8, right: *const u8) -> i32;
     fn spatial_writer_finish(writer: *mut c_void) -> i32;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    Rgb8 = 0,
+    Nv12 = 1,
+    P010 = 2,
+}
+
+impl PixelFormat {
+    pub fn frame_bytes(self, width: u32, height: u32) -> usize {
+        let pixels = width as usize * height as usize;
+        match self {
+            Self::Rgb8 | Self::P010 => pixels * 3,
+            Self::Nv12 => pixels * 3 / 2,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct VideoFormat {
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub pixel_format: PixelFormat,
 }
 
 pub struct SpatialMetadata {
@@ -38,20 +64,24 @@ impl Default for SpatialMetadata {
 
 pub struct SpatialVideoWriter {
     writer: *mut c_void,
-    width: u32,
-    height: u32,
+    format: VideoFormat,
 }
 
 impl SpatialVideoWriter {
     pub fn new(
         output_path: &Path,
         audio_source: Option<&Path>,
-        width: u32,
-        height: u32,
-        fps: f64,
+        format: &VideoFormat,
         metadata: &SpatialMetadata,
     ) -> SpatialResult<Self> {
-        assert!(width > 0 && height > 0 && fps > 0.0);
+        assert!(format.width > 0 && format.height > 0 && format.fps > 0.0);
+        let odd_size = format.width % 2 != 0 || format.height % 2 != 0;
+        if format.pixel_format != PixelFormat::Rgb8 && odd_size {
+            return Err(SpatialError::Other(format!(
+                "4:2:0 video needs an even eye size, got {}x{}",
+                format.width, format.height
+            )));
+        }
         assert!((-1.0..=1.0).contains(&metadata.disparity_adjustment));
         let output = path_to_cstring(output_path)?;
         let audio = audio_source.map(path_to_cstring).transpose()?;
@@ -59,9 +89,10 @@ impl SpatialVideoWriter {
             spatial_writer_create(
                 output.as_ptr(),
                 audio.as_ref().map_or(std::ptr::null(), |a| a.as_ptr()),
-                width as i32,
-                height as i32,
-                fps,
+                format.width as i32,
+                format.height as i32,
+                format.fps,
+                format.pixel_format as i32,
                 (metadata.baseline_mm * 1000.0).round() as u32,
                 (metadata.horizontal_fov_degrees * 1000.0).round() as u32,
                 (metadata.disparity_adjustment * 10000.0).round() as i32,
@@ -75,16 +106,28 @@ impl SpatialVideoWriter {
         }
         Ok(Self {
             writer,
-            width,
-            height,
+            format: *format,
         })
     }
 
     pub fn append(&mut self, left: &DynamicImage, right: &DynamicImage) -> SpatialResult<()> {
+        assert_eq!(self.format.pixel_format, PixelFormat::Rgb8);
         let left = left.to_rgb8();
         let right = right.to_rgb8();
-        assert_eq!(left.dimensions(), (self.width, self.height));
-        assert_eq!(right.dimensions(), (self.width, self.height));
+        assert_eq!(left.dimensions(), (self.format.width, self.format.height));
+        assert_eq!(right.dimensions(), (self.format.width, self.format.height));
+        self.append_raw(&left, &right)
+    }
+
+    pub fn append_raw(&mut self, left: &[u8], right: &[u8]) -> SpatialResult<()> {
+        let VideoFormat {
+            width,
+            height,
+            pixel_format,
+            ..
+        } = self.format;
+        assert_eq!(left.len(), pixel_format.frame_bytes(width, height));
+        assert_eq!(right.len(), pixel_format.frame_bytes(width, height));
         let status = unsafe { spatial_writer_append(self.writer, left.as_ptr(), right.as_ptr()) };
         if status != 0 {
             return Err(SpatialError::Other(format!(
