@@ -388,30 +388,36 @@ fn hdr_side_by_side_source_keeps_color_depth_and_eyes() {
 #[test]
 fn color_tags_come_from_the_caller() {
     let dir = tempfile::tempdir().unwrap();
-    for (index, (pixel_format, color)) in [
+    for (index, (pixel_format, color, written)) in [
         (
             PixelFormat::P010,
+            color_stream("bt2020", "arib-std-b67", "bt2020nc", "tv"),
             color_stream("bt2020", "arib-std-b67", "bt2020nc", "tv"),
         ),
         (
             PixelFormat::P010,
             color_stream("smpte432", "bt709", "bt709", "pc"),
+            color_stream("smpte432", "bt709", "bt709", "pc"),
         ),
         (
             PixelFormat::P010,
             color_stream("unknown", "unknown", "unknown", "tv"),
+            color_stream("bt709", "bt709", "bt709", "tv"),
         ),
         (
             PixelFormat::Nv12,
+            color_stream("smpte170m", "bt709", "smpte170m", "tv"),
             color_stream("smpte170m", "bt709", "smpte170m", "tv"),
         ),
         (
             PixelFormat::Nv12,
             color_stream("bt709", "bt709", "bt709", "pc"),
+            color_stream("bt709", "bt709", "bt709", "pc"),
         ),
         (
             PixelFormat::Nv12,
             color_stream("unknown", "unknown", "smpte170m", "tv"),
+            color_stream("bt709", "bt709", "smpte170m", "tv"),
         ),
     ]
     .iter()
@@ -423,7 +429,7 @@ fn color_tags_come_from_the_caller() {
             ..format(*pixel_format)
         };
         let eyes = write_yuv(&path, &format);
-        assert_same_color(&probe(&path), color);
+        assert_same_color(&probe(&path), written);
         let pix_fmt = if *pixel_format == PixelFormat::P010 {
             "p010le"
         } else {
@@ -434,12 +440,25 @@ fn color_tags_come_from_the_caller() {
 }
 
 #[test]
-fn missing_color_tags_are_unspecified_video_range() {
+fn missing_color_tags_are_bt709_video_range() {
     assert_eq!(
         ColorTags::from_ffprobe_stream(&serde_json::json!({})).unwrap(),
-        ColorTags::from_ffprobe_stream(&color_stream("unknown", "unknown", "unknown", "tv"))
-            .unwrap()
+        ColorTags::BT709
     );
+}
+
+#[test]
+fn missing_color_tags_are_written_as_bt709() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = output_path(&dir, "untagged.mov");
+	let format = VideoFormat {
+		color: ColorTags::from_ffprobe_stream(&serde_json::json!({})).unwrap(),
+		..format(PixelFormat::P010)
+	};
+	write_yuv(&path, &format);
+	let stream = probe(&path);
+	assert_two_views(&stream);
+	assert_same_color(&stream, &color_stream("bt709", "bt709", "bt709", "tv"));
 }
 
 #[test]

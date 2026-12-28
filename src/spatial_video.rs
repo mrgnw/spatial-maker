@@ -51,8 +51,6 @@ pub enum Projection {
     Fisheye = 3,
 }
 
-const UNSPECIFIED_COLOR_CODE: u8 = 2;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ColorTags {
     primaries: u8,
@@ -74,8 +72,7 @@ impl ColorTags {
         let unsupported =
             |key: &str| SpatialError::Other(format!("MV-HEVC cannot store {key} {}", tag(key)));
         let primaries = match tag("color_primaries") {
-            "bt709" => 1,
-            "unknown" => UNSPECIFIED_COLOR_CODE,
+            "bt709" | "unknown" => 1,
             "bt470bg" => 5,
             "smpte170m" => 6,
             "bt2020" => 9,
@@ -84,8 +81,7 @@ impl ColorTags {
             _ => return Err(unsupported("color_primaries")),
         };
         let transfer = match tag("color_transfer") {
-            "bt709" | "smpte170m" | "bt2020-10" | "bt2020-12" => 1,
-            "unknown" => UNSPECIFIED_COLOR_CODE,
+            "bt709" | "smpte170m" | "bt2020-10" | "bt2020-12" | "unknown" => 1,
             "smpte240m" => 7,
             "linear" => 8,
             "iec61966-2-1" => 13,
@@ -95,8 +91,7 @@ impl ColorTags {
             _ => return Err(unsupported("color_transfer")),
         };
         let matrix = match tag("color_space") {
-            "bt709" => 1,
-            "unknown" => UNSPECIFIED_COLOR_CODE,
+            "bt709" | "unknown" => 1,
             "bt470bg" | "smpte170m" => 6,
             "smpte240m" => 7,
             "bt2020nc" => 9,
