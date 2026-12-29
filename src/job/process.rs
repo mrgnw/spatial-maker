@@ -10,6 +10,8 @@ use std::thread;
 use std::time::Duration;
 
 const STDOUT_LIMIT: u64 = 16 * 1024 * 1024;
+
+#[derive(Clone)]
 pub struct Watch {
 	cancelled: Arc<AtomicBool>,
 	resumed: Arc<AtomicBool>,
@@ -60,11 +62,47 @@ impl Watch {
 		self.stall_limit = Duration::from_secs(seconds);
 	}
 
+	pub fn with_stall_limit(&self, limit: Duration) -> Self {
+		Self { stall_limit: self.stall_limit.min(limit), ..self.clone() }
+	}
+
 	pub fn check_cancelled(&self) -> Result<(), Failure> {
 		if self.cancelled.load(Ordering::SeqCst) {
 			return Err(Failure::new(Reason::Cancelled, "received SIGTERM or SIGINT"));
 		}
 		Ok(())
+	}
+
+	pub fn supervise<T>(
+		&self,
+		task: &str,
+		progress: &mut Progress,
+		mut done: impl FnMut() -> Result<Option<T>, Failure>,
+		mut advanced: impl FnMut(&mut Progress, Duration) -> Result<u64, Failure>,
+	) -> Result<T, Failure> {
+		let mut clock = StallClock::start();
+		let mut seen = 0;
+		loop {
+			if let Some(result) = done()? {
+				return Ok(result);
+			}
+			self.check_cancelled()?;
+			thread::sleep(TICK);
+			let counted = clock.tick(&self.resumed);
+			let count = advanced(progress, counted)?;
+			if count != seen {
+				seen = count;
+				clock.restart();
+				progress.heartbeat();
+			}
+			if clock.idle() >= self.stall_limit {
+				let seconds = self.stall_limit.as_secs();
+				return Err(Failure::new(
+					Reason::Stalled,
+					format!("{task} made no progress for {seconds} s"),
+				));
+			}
+		}
 	}
 
 	pub fn output<T: Send + 'static>(
@@ -89,33 +127,16 @@ impl Watch {
 			thread::spawn(move || count_frames(pipe, &counter));
 		}
 
-		let mut clock = StallClock::start();
-		let mut seen = 0;
-		let outcome = loop {
-			match child.try_wait() {
-				Ok(Some(status)) => break Ok(status),
-				Ok(None) => {}
-				Err(error) => break Err(Failure::new(Reason::InternalError, format!("{tool}: {error}"))),
-			}
-			if let Err(cancelled) = self.check_cancelled() {
-				break Err(cancelled);
-			}
-			thread::sleep(TICK);
-			clock.tick(&self.resumed);
-			let counted = advanced.load(Ordering::SeqCst);
-			if counted != seen {
-				seen = counted;
-				clock.restart();
-				progress.heartbeat();
-			}
-			if clock.idle() >= self.stall_limit {
-				let seconds = self.stall_limit.as_secs();
-				break Err(Failure::new(
-					Reason::Stalled,
-					format!("{tool} made no progress for {seconds} s"),
-				));
-			}
-		};
+		let outcome = self.supervise(
+			&tool,
+			progress,
+			|| {
+				child
+					.try_wait()
+					.map_err(|error| Failure::new(Reason::InternalError, format!("{tool}: {error}")))
+			},
+			|_, _| Ok(advanced.load(Ordering::SeqCst)),
+		);
 
 		let status = match outcome {
 			Ok(status) => status,

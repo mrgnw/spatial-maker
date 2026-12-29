@@ -3,8 +3,10 @@ pub mod depth;
 pub mod depth_filter;
 pub mod depth_refine;
 pub mod error;
+#[cfg(all(target_os = "macos", feature = "coreml"))]
 pub mod eyes;
 pub mod image_loader;
+#[cfg(all(target_os = "macos", feature = "coreml"))]
 pub mod job;
 pub mod model;
 #[cfg(all(target_os = "macos", feature = "coreml"))]

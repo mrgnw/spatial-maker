@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
+const BINARY: &str = env!("CARGO_BIN_EXE_spatial-maker");
 const CLIPS: [(&str, Packing, Fullness); 8] = [
 	("sbs", Packing::SideBySide, Fullness::Full),
 	("hsbs", Packing::SideBySide, Fullness::Half),
@@ -140,22 +141,64 @@ fn assert_same_frames(source: &Path, output: &Path, name: &str) {
 	assert!(error.abs() <= 0.001, "{name}: the video ends {error} s off");
 }
 
-#[tokio::test]
+fn run_job(source: &Path, output: &Path, packing: Packing, fullness: Fullness, eye_order: &str) -> (u32, u32) {
+	let work_dir = output.parent().unwrap();
+	let job = serde_json::json!({
+		"contract": 1,
+		"mode": "existing_stereo",
+		"source": source,
+		"output": output,
+		"work_dir": work_dir,
+		"stereo": {
+			"packing": match packing {
+				Packing::SideBySide => "side_by_side",
+				Packing::TopBottom => "top_bottom",
+			},
+			"fullness": match fullness {
+				Fullness::Full => "full",
+				Fullness::Half => "half",
+			},
+			"eye_order": eye_order,
+		},
+		"projection": {"kind": "half_equirect", "hfov": null},
+		"tracks": {"audio": "copy", "subtitles": "copy"},
+		"video": {"bit_rate": null, "max_bit_rate": null},
+		"limits": {"stall_seconds": 60, "max_output_bytes": 1_000_000_000u64}
+	});
+	let file = work_dir.join("job.json");
+	std::fs::write(&file, job.to_string()).unwrap();
+	let stdout = run(Command::new(BINARY).args(["job", "run"]).arg(file));
+	let stdout = String::from_utf8(stdout).unwrap();
+	let result: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
+	run(Command::new(BINARY).arg("verify").arg(output).args(["--json", "--projection", "half_equirect"]));
+	["eye_width", "eye_height"].map(|key| result[key].as_u64().unwrap() as u32).into()
+}
+
+#[test]
 #[ignore = "needs: uv run scripts/make_stereo_fixtures.py samples/stereo"]
-async fn unpacked_fixtures_keep_frame_times_and_eyes() {
+fn job_run_keeps_frame_times_and_eyes_of_the_fixtures() {
 	let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/stereo");
-	let dir = tempfile::tempdir().unwrap();
-	for (name, packing, fullness) in CLIPS {
-		let source = fixtures.join(format!("{name}.mp4"));
-		for (eye_order, expected) in
-			[(EyeOrder::LeftFirst, Eyes::InOrder), (EyeOrder::RightFirst, Eyes::Swapped)]
-		{
-			let output = dir.path().join(format!("{name}-{expected:?}.mov"));
-			let (width, height) = unpack(&source, &output, packing, fullness, eye_order).await;
-			assert_same_frames(&source, &output, name);
-			let halves = source_halves(&source, packing, width, height);
-			assert_eq!(assignment(&output, &halves, width, height), expected, "{name}");
-		}
+	for pair in CLIPS.chunks(2) {
+		std::thread::scope(|scope| {
+			for &(name, packing, fullness) in pair {
+				let fixture = fixtures.join(format!("{name}.mp4"));
+				scope.spawn(move || {
+					let dir = tempfile::tempdir().unwrap();
+					let root = dir.path().canonicalize().unwrap();
+					let source = root.join("video_only.mp4");
+					ffmpeg(&["-i", fixture.to_str().unwrap(), "-map", "0:V:0", "-c", "copy"], &source);
+					for (eye_order, expected) in [("left_first", Eyes::InOrder), ("right_first", Eyes::Swapped)] {
+						let work_dir = root.join(eye_order);
+						std::fs::create_dir(&work_dir).unwrap();
+						let output = work_dir.join("spatial.mov");
+						let (width, height) = run_job(&source, &output, packing, fullness, eye_order);
+						assert_same_frames(&source, &output, name);
+						let halves = source_halves(&source, packing, width, height);
+						assert_eq!(assignment(&output, &halves, width, height), expected, "{name}");
+					}
+				});
+			}
+		});
 	}
 }
 

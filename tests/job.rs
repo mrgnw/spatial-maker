@@ -86,33 +86,45 @@ impl Sandbox {
 	}
 }
 
-fn result_of(output: &Output) -> Value {
+fn events_of(output: &Output) -> Vec<Value> {
 	let stdout = String::from_utf8(output.stdout.clone()).unwrap();
-	let mut lines: Vec<Value> = stdout
-		.lines()
-		.map(|line| serde_json::from_str(line).unwrap())
-		.collect();
+	stdout.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
+}
+
+fn result_of(output: &Output) -> Value {
+	let mut lines = events_of(output);
 	let result = lines.pop().expect("no result line");
 	assert_eq!(result["event"], "result");
-	assert_eq!(result["ok"], false);
-	assert_eq!(result.as_object().unwrap().len(), 5);
-	assert_eq!(output.status.code(), Some(1));
+	let ok = result["ok"] == true;
+	assert_eq!(result.as_object().unwrap().len(), if ok { 7 } else { 5 });
+	assert_eq!(output.status.code(), Some(i32::from(!ok)));
 	assert_eq!(
 		lines[0],
 		json!({"event": "progress", "phase": "preflight", "pct": 0.0, "fps": null})
 	);
-	let mut pct = 0.0;
-	for line in lines {
-		assert_eq!(line["event"], "progress");
-		assert!(line["pct"].as_f64().unwrap() >= pct);
-		pct = line["pct"].as_f64().unwrap();
+	for phase in lines.chunk_by(|one, next| one["phase"] == next["phase"]) {
+		let pcts: Vec<f64> = phase.iter().map(|line| line["pct"].as_f64().unwrap()).collect();
+		assert_eq!(pcts[0], 0.0, "{phase:?}");
+		assert!(pcts.is_sorted(), "{phase:?}");
+		let failed = !ok && phase[0]["phase"] == lines.last().unwrap()["phase"];
+		assert!(failed || pcts.last() == Some(&100.0), "{phase:?}");
+	}
+	if ok {
+		let mut phases: Vec<&str> = lines.iter().map(|line| line["phase"].as_str().unwrap()).collect();
+		phases.dedup();
+		assert_eq!(phases, ["preflight", "encode", "verify"]);
 	}
 	result
 }
 
 #[track_caller]
 fn assert_fails(result: &Value, reason: &str, detail: &str) {
-	assert_eq!(result["phase"], "preflight", "{result}");
+	assert_fails_in("preflight", result, reason, detail);
+}
+
+#[track_caller]
+fn assert_fails_in(phase: &str, result: &Value, reason: &str, detail: &str) {
+	assert_eq!(result["phase"], phase, "{result}");
 	assert_eq!(result["reason"], reason, "{result}");
 	assert!(result["detail"].as_str().unwrap().contains(detail), "{result}");
 }
@@ -378,7 +390,10 @@ fn without_a_video_duration_the_end_comes_from_the_video_packets() {
 		bytes[at] = b'X';
 	}
 	fs::write(&clip, bytes).unwrap();
-	assert_fails(&sandbox.run(&sandbox.job(&clip)), "not_stereo", "blocks match");
+	let output = sandbox.command(&sandbox.job(&clip).to_string()).output().unwrap();
+	assert_fails(&result_of(&output), "not_stereo", "blocks match");
+	let log = String::from_utf8(output.stderr).unwrap();
+	assert!(!log.contains("reading them all"), "{log}");
 }
 
 #[test]
@@ -426,31 +441,194 @@ fn decoded_frames_hold_off_the_stall_and_keep_progress_coming() {
 	assert!(longest_gap < Duration::from_secs(5), "{longest_gap:?}");
 }
 
+fn names_in(dir: &Path) -> Vec<String> {
+	let mut names: Vec<String> =
+		fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect();
+	names.sort();
+	names
+}
+
 #[test]
-fn valid_jobs_stop_at_the_unimplemented_mode() {
+fn a_stereo_clip_becomes_a_verified_spatial_video() {
 	let sandbox = Sandbox::new();
-	let side_by_side = sandbox.stereo_clip();
-	let top_bottom = sandbox.clip(
+	fs::write(sandbox.work_dir.join("client.json"), "{}").unwrap();
+	let mut job = sandbox.job(&sandbox.clip(
 		"ou.mp4",
 		"testsrc2=s=320x180:r=24:d=1,split[a][b];[a][b]vstack",
 		&["-pix_fmt", "yuv420p"],
-	);
-	fs::write(sandbox.work_dir.join("client.json"), "{}").unwrap();
-
-	assert_fails(
-		&sandbox.run(&sandbox.job(&side_by_side)),
-		"unsupported_mode",
-		"not implemented",
-	);
-	let mut job = sandbox.job(&top_bottom);
+	));
 	job["stereo"]["packing"] = json!("top_bottom");
-	assert_fails(&sandbox.run(&job), "unsupported_mode", "not implemented");
+	job["projection"] = json!({"kind": "half_equirect", "hfov": 180});
+	job["video"] = json!({"bit_rate": 1_000_000, "max_bit_rate": 100_000_000});
 
-	let left: Vec<_> = fs::read_dir(&sandbox.work_dir)
-		.unwrap()
-		.map(|entry| entry.unwrap().file_name())
-		.collect();
-	assert_eq!(left, ["client.json"]);
+	let output = sandbox.work_dir.join("spatial.mov");
+	assert_eq!(
+		sandbox.run(&job),
+		json!({
+			"event": "result", "ok": true, "output": output,
+			"eye_width": 320, "eye_height": 180, "frames": 24, "duration": "1/1"
+		})
+	);
+	assert_eq!(names_in(&sandbox.work_dir), ["client.json", "spatial.mov"]);
+
+	let verified = Command::new(BINARY)
+		.arg("verify")
+		.arg(&output)
+		.args(["--json", "--projection", "half_equirect", "--hfov", "180"])
+		.output()
+		.unwrap();
+	let report: Value = serde_json::from_slice(&verified.stdout).unwrap();
+	assert_eq!(report["ok"], true, "{report}");
+	assert_eq!(report["video"]["baseline_mm"], Value::Null, "{report}");
+
+	assert_fails(&sandbox.run(&job), "output_exists", "output");
+}
+
+#[test]
+fn rounded_matroska_durations_do_not_add_up_to_a_shorter_video() {
+    let sandbox = Sandbox::new();
+    let clip = sandbox.clip(
+        "rounded.mkv",
+        "testsrc2=s=320x180:r=60:d=5,split[a][b];[a][b]hstack",
+        &["-pix_fmt", "yuv420p"],
+    );
+    let result = sandbox.run(&sandbox.job(&clip));
+    assert_eq!(result["frames"], 300, "{result}");
+    let (ticks, scale) = result["duration"]
+        .as_str()
+        .unwrap()
+        .split_once('/')
+        .unwrap();
+    let seconds = ticks.parse::<f64>().unwrap() / scale.parse::<f64>().unwrap();
+    assert!((seconds - 5.0).abs() < 0.002, "{result}");
+}
+
+#[test]
+fn sources_with_tracks_that_would_be_lost_are_refused() {
+	let sandbox = Sandbox::new();
+	let subtitles = sandbox.path.join("lines.srt");
+	fs::write(&subtitles, "1\n00:00:00,000 --> 00:00:00,500\nline\n").unwrap();
+	let chapters = sandbox.path.join("chapters.txt");
+	fs::write(&chapters, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=1\ntitle=one\n").unwrap();
+	let (subtitles, chapters) = (subtitles.to_str().unwrap(), chapters.to_str().unwrap());
+	let cases: [(&str, &[&str], &str); 3] = [
+		("audio.mp4", &["-f", "lavfi", "-i", "sine=d=1"], "1 audio track "),
+		("subtitles.mkv", &["-i", subtitles, "-c:s", "srt"], "1 text subtitle track "),
+		("chapters.mp4", &["-i", chapters, "-map_chapters", "1"], "1 chapter "),
+	];
+	for (name, input, detail) in cases {
+		let clip = sandbox.clip(name, STEREO_SBS, &[input, &["-pix_fmt", "yuv420p"]].concat());
+		assert_fails(&sandbox.run(&sandbox.job(&clip)), "unsupported_mode", detail);
+		assert!(names_in(&sandbox.work_dir).is_empty());
+	}
+}
+
+#[test]
+fn outputs_over_a_limit_are_not_published() {
+	let sandbox = Sandbox::new();
+	let clip = sandbox.stereo_clip();
+	for (pointer, limit, reason) in [
+		("/limits/max_output_bytes", 1000, "output_limit"),
+		("/video/max_bit_rate", 1000, "output_size_exceeded"),
+	] {
+		let mut job = sandbox.job(&clip);
+		*job.pointer_mut(pointer).unwrap() = json!(limit);
+		assert_fails_in("encode", &sandbox.run(&job), reason, "limit 1000");
+		assert!(names_in(&sandbox.work_dir).is_empty(), "{reason}");
+	}
+}
+
+impl Sandbox {
+	fn fake_decoder(&self, script: &str) -> String {
+		let real = Command::new("which").arg("ffmpeg").output().unwrap().stdout;
+		let real = String::from_utf8(real).unwrap();
+		self.fake_tool(
+			"ffmpeg",
+			&format!("case \"$*\" in *stats_enc_pre*) {script} ;; esac\nexec '{}' \"$@\"", real.trim()),
+		)
+	}
+
+	fn long_job(&self) -> Value {
+		self.job(&self.clip(
+			"long.mp4",
+			"testsrc2=s=320x180:r=24:d=60,split[a][b];[a][b]hstack",
+			&["-pix_fmt", "yuv420p", "-preset", "ultrafast"],
+		))
+	}
+
+	fn run_until_encoding(&self, job: &Value, act: impl FnOnce(u32)) -> Output {
+		let mut child = self
+			.command(&job.to_string())
+			.process_group(0)
+			.stdout(Stdio::piped())
+			.spawn()
+			.unwrap();
+		let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+		let mut stdout = String::new();
+		let mut act = Some(act);
+		while let Some(line) = lines.next() {
+			let line = line.unwrap();
+			if line.contains("\"encode\"") && !line.contains("\"pct\":0.0") {
+				if let Some(act) = act.take() {
+					act(child.id());
+				}
+			}
+			stdout.push_str(&line);
+			stdout.push('\n');
+		}
+		assert!(act.is_none(), "the encode was over too soon: {stdout}");
+		Output { status: child.wait().unwrap(), stdout: stdout.into_bytes(), stderr: Vec::new() }
+	}
+}
+
+#[test]
+fn decoder_failures_are_reported_in_the_decode_phase() {
+	let sandbox = Sandbox::new();
+	let mut job = sandbox.job(&sandbox.stereo_clip());
+	job["limits"]["stall_seconds"] = json!(2);
+	for (script, phase, reason, detail) in [
+		("echo broken >&2; exit 1", "decode", "media_decode_error", "broken"),
+		("exec sleep 30", "encode", "stalled", "2 s"),
+	] {
+		let path = sandbox.fake_decoder(script);
+		let output = sandbox.command(&job.to_string()).env("PATH", path).output().unwrap();
+		assert_fails_in(phase, &result_of(&output), reason, detail);
+		assert!(names_in(&sandbox.work_dir).is_empty(), "{reason}");
+	}
+}
+
+#[test]
+fn a_cancelled_encode_leaves_nothing_behind() {
+	let sandbox = Sandbox::new();
+	let output = sandbox.run_until_encoding(&sandbox.long_job(), |group| signal("-TERM", group));
+	assert_fails_in("encode", &result_of(&output), "cancelled", "SIGTERM");
+	assert!(names_in(&sandbox.work_dir).is_empty());
+}
+
+#[test]
+fn a_paused_encode_finishes() {
+	let sandbox = Sandbox::new();
+	let mut job = sandbox.long_job();
+	job["limits"]["stall_seconds"] = json!(2);
+	let output = sandbox.run_until_encoding(&job, |group| {
+		signal("-STOP", group);
+		sleep(Duration::from_secs(4));
+		signal("-CONT", group);
+	});
+	let result = result_of(&output);
+	assert_eq!(result["ok"], true, "{result}");
+	assert_eq!(result["frames"], 1440);
+}
+
+#[test]
+fn an_output_that_appears_during_the_encode_is_kept() {
+	let sandbox = Sandbox::new();
+	let job = sandbox.long_job();
+	let taken = sandbox.work_dir.join("spatial.mov");
+	let output = sandbox.run_until_encoding(&job, |_| fs::write(&taken, "mine").unwrap());
+	assert_fails_in("verify", &result_of(&output), "output_exists", "output");
+	assert_eq!(fs::read_to_string(&taken).unwrap(), "mine");
+	assert_eq!(names_in(&sandbox.work_dir), ["spatial.mov"]);
 }
 
 #[test]
