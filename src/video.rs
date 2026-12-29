@@ -451,6 +451,7 @@ fn encode_spatial_video(
 			pixel_format: PixelFormat::Rgb8,
 			projection: Projection::Rectilinear,
 			color: ColorTags::BT709,
+			bit_rate: None,
 		},
 		&SpatialMetadata {
 			disparity_adjustment: comfort_disparity_adjustment(max_disparity, metadata.width),

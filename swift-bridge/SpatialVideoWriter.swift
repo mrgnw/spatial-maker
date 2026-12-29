@@ -5,6 +5,7 @@ import Foundation
 import VideoToolbox
 
 let appendTimeoutSeconds = 30.0
+let longestCountedWaitSeconds = 0.1
 let movieTimeScale: CMTimeScale = 90000
 
 @available(macOS 14.0, *)
@@ -21,7 +22,8 @@ final class SpatialVideoWriter {
 
 	init(
 		outputURL: URL, audioSourceURL: URL?, width: Int, height: Int,
-		pixelFormat: InputPixelFormat, projection: Projection, color: ColorTags, spatial: SpatialMetadata
+		pixelFormat: InputPixelFormat, projection: Projection, color: ColorTags, bitRate: Int64,
+		spatial: SpatialMetadata
 	) throws {
 		precondition(width > 0 && height > 0)
 		precondition(pixelFormat == .rgb8 || (width % 2 == 0 && height % 2 == 0))
@@ -36,6 +38,9 @@ final class SpatialVideoWriter {
 			compression[kVTCompressionPropertyKey_ProfileLevel] = kVTProfileLevel_HEVC_Main10_AutoLevel
 		}
 		compression.merge(try color.compressionProperties()) { $1 }
+		if bitRate > 0 {
+			compression[kVTCompressionPropertyKey_AverageBitRate] = bitRate
+		}
 
 		videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: [
 			AVVideoCodecKey: AVVideoCodecType.hevc,
@@ -102,12 +107,23 @@ final class SpatialVideoWriter {
 		}
 	}
 
+	func cancel() {
+		if lastTime != nil {
+			videoInput.markAsFinished()
+			audio?.cancel()
+		}
+		writer.cancelWriting()
+	}
+
 	private func waitUntilReady() throws {
-		let deadline = Date().addingTimeInterval(appendTimeoutSeconds)
+		var waited = 0.0
+		var checked = Date()
 		while !videoInput.isReadyForMoreMediaData {
 			guard writer.status == .writing else { throw WriterError.append("writer stopped: \(String(describing: writer.error))") }
-			guard Date() < deadline else { throw WriterError.append("video input not ready after \(appendTimeoutSeconds)s") }
+			guard waited < appendTimeoutSeconds else { throw WriterError.append("video input not ready after \(appendTimeoutSeconds)s") }
 			usleep(1000)
+			waited += min(max(Date().timeIntervalSince(checked), 0), longestCountedWaitSeconds)
+			checked = Date()
 		}
 	}
 
@@ -225,10 +241,12 @@ struct SpatialMetadata {
 			kVTCompressionPropertyKey_HasLeftStereoEyeView: true,
 			kVTCompressionPropertyKey_HasRightStereoEyeView: true,
 			kVTCompressionPropertyKey_HeroEye: kCMFormatDescriptionHeroEye_Left,
-			kVTCompressionPropertyKey_StereoCameraBaseline: baselineMicrometers,
 			kVTCompressionPropertyKey_HorizontalDisparityAdjustment: disparityAdjustment,
 			kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration: 2.0,
 		]
+		if baselineMicrometers > 0 {
+			properties[kVTCompressionPropertyKey_StereoCameraBaseline] = baselineMicrometers
+		}
 		if #available(macOS 14.4, *), horizontalFOVMillidegrees > 0 {
 			properties[kVTCompressionPropertyKey_HorizontalFieldOfView] = horizontalFOVMillidegrees
 		}
@@ -308,6 +326,11 @@ final class AudioPassthrough {
 	func waitUntilDone() {
 		done.wait()
 	}
+
+	func cancel() {
+		queue.sync { reader.cancelReading() }
+		done.wait()
+	}
 }
 
 @available(macOS 14.0, *)
@@ -358,6 +381,7 @@ public func spatialWriterCreate(
 	_ colorTransfer: Int32,
 	_ colorMatrix: Int32,
 	_ colorFullRange: Bool,
+	_ bitRate: Int64,
 	_ baselineMicrometers: UInt32,
 	_ horizontalFOVMillidegrees: UInt32,
 	_ disparityAdjustment: Int32,
@@ -396,6 +420,7 @@ public func spatialWriterCreate(
 				color: ColorTags(
 					primaries: colorPrimaries, transfer: colorTransfer, matrix: colorMatrix, fullRange: colorFullRange
 				),
+				bitRate: bitRate,
 				spatial: spatial
 			)
 			return Unmanaged.passRetained(writer).toOpaque()
@@ -430,6 +455,13 @@ public func spatialWriterAppend(
 			return -2
 		}
 	}
+}
+
+@_cdecl("spatial_writer_cancel")
+public func spatialWriterCancel(_ writerPtr: UnsafeMutableRawPointer) {
+	guard #available(macOS 14.0, *) else { return }
+	let writer = Unmanaged<SpatialVideoWriter>.fromOpaque(writerPtr).takeRetainedValue()
+	autoreleasepool { writer.cancel() }
 }
 
 @_cdecl("spatial_writer_finish")
