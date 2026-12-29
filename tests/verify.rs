@@ -1,5 +1,8 @@
 #![cfg(all(target_os = "macos", feature = "coreml"))]
 
+mod common;
+
+use common::TestCommand;
 use serde_json::{json, Value};
 use spatial_maker::decode::FrameTime;
 use spatial_maker::spatial_video::{
@@ -16,8 +19,8 @@ fn ffmpeg(args: &[&str], output: &Path) {
 		.args(["-v", "error"])
 		.args(args)
 		.arg(output)
-		.status()
-		.unwrap();
+		.test_output()
+		.unwrap().status;
 	assert!(status.success(), "ffmpeg could not make {}", output.display());
 }
 
@@ -52,7 +55,7 @@ fn verify(file: &Path, options: &[&str]) -> Value {
 		.arg(file)
 		.arg("--json")
 		.args(options)
-		.output()
+		.test_output()
 		.unwrap();
 	let stdout = String::from_utf8(output.stdout).unwrap();
 	assert_eq!(stdout.lines().count(), 1, "{stdout}");
@@ -253,7 +256,7 @@ fn usage_errors_write_nothing_to_stdout() {
 		&["verify", "clip.mov", "--json", "--hfov", "90"],
 		&["verify", "clip.mov", "--json", "--projection", "cube"],
 	] {
-		let output = Command::new(BINARY).args(args).output().unwrap();
+		let output = Command::new(BINARY).args(args).test_output().unwrap();
 		assert_eq!(output.status.code(), Some(2), "{args:?}");
 		assert!(output.stdout.is_empty());
 	}

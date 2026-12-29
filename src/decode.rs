@@ -270,20 +270,17 @@ impl YuvDecoder {
 	}
 
 	async fn finish(&mut self) -> Result<(), DecodeError> {
-		let mut missing = 0u64;
-		while self.stall.limit(self.times.recv()).await?.is_some() {
-			missing += 1;
-		}
-		let status = self
-			.stall
-			.limit(self.child.wait())
-			.await?
-			.map_err(|e| DecodeError::Media(format!("cannot wait for ffmpeg: {e}")))?;
-		let errors = self
-			.stall
-			.limit(&mut self.errors)
-			.await?
-			.map_err(|e| DecodeError::Media(format!("cannot read ffmpeg errors: {e}")))?;
+		let (missing, status, errors) = self.stall.limit(async {
+			let mut missing = 0u64;
+			while self.times.recv().await.is_some() {
+				missing += 1;
+			}
+			let status = self.child.wait().await
+				.map_err(|e| DecodeError::Media(format!("cannot wait for ffmpeg: {e}")))?;
+			let errors = (&mut self.errors).await
+				.map_err(|e| DecodeError::Media(format!("cannot read ffmpeg errors: {e}")))?;
+			Ok::<_, DecodeError>((missing, status, errors))
+		}).await??;
 
 		if !status.success() || !errors.is_empty() {
 			return Err(DecodeError::Media(format!("ffmpeg {status}: {}", errors.trim())));
@@ -331,6 +328,12 @@ impl YuvDecoder {
 			)));
 		}
 		Ok(())
+	}
+}
+
+impl Drop for YuvDecoder {
+	fn drop(&mut self) {
+		self.errors.abort();
 	}
 }
 
@@ -500,31 +503,14 @@ async fn probe(input: &Path, stall: &Stall) -> Result<Source, DecodeError> {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use std::io::{BufRead, Write};
-	use std::os::unix::process::CommandExt;
-	use std::process::Output;
+	use crate::test_process::{TestChild, TestCommand};
 
 	const STALL: Duration = Duration::from_secs(60);
 	const DEADLINE: Duration = Duration::from_secs(60);
 	const VFR: &str = "settb=1/90000,setpts='(N+floor(N/8)+0.2*mod(N,3))/30/TB'";
 
-	fn output_by_deadline(command: &mut std::process::Command) -> Output {
-		let child =
-			command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
-		let pid = child.id().to_string();
-		let (sender, output) = std::sync::mpsc::channel();
-		std::thread::spawn(move || sender.send(child.wait_with_output()));
-		match output.recv_timeout(DEADLINE) {
-			Ok(output) => output.unwrap(),
-			Err(_) => {
-				signal("-KILL", &pid);
-				panic!("{command:?} ran past the test deadline");
-			}
-		}
-	}
-
 	fn signal(name: &str, target: &str) {
-		let output = output_by_deadline(std::process::Command::new("kill").args([name, "--", target]));
+		let output = std::process::Command::new("kill").args([name, "--", target]).test_output().unwrap();
 		assert!(output.status.success(), "kill {name} {target} failed");
 	}
 
@@ -533,7 +519,7 @@ mod tests {
 	}
 
 	fn run(program: &str, args: &[&str], path: &Path) -> Vec<u8> {
-		let output = output_by_deadline(std::process::Command::new(program).args(args).arg(path));
+		let output = std::process::Command::new(program).args(args).arg(path).test_output().unwrap();
 		assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 		output.stdout
 	}
@@ -693,10 +679,12 @@ mod tests {
 	}
 
 	fn assert_ffmpeg_accepts(path: &Path) {
-		let mut command = std::process::Command::new("ffmpeg");
-		let output = output_by_deadline(
-			command.args(["-v", "error", "-xerror", "-i"]).arg(path).args(["-f", "null", "-"]),
-		);
+		let output = std::process::Command::new("ffmpeg")
+			.args(["-v", "error", "-xerror", "-i"])
+			.arg(path)
+			.args(["-f", "null", "-"])
+			.test_output()
+			.unwrap();
 		assert!(output.status.success() && output.stderr.is_empty(), "ffmpeg must not notice the cut");
 	}
 
@@ -827,66 +815,43 @@ mod tests {
 		}
 	}
 
-	struct OwnGroup(std::process::Child);
-
-	impl Drop for OwnGroup {
-		fn drop(&mut self) {
-			if matches!(self.0.try_wait(), Ok(None)) {
-				signal("-KILL", &format!("-{}", self.0.id()));
-				let _ = self.0.wait();
-			}
-		}
-	}
-
 	#[tokio::test]
 	async fn stopped_time_does_not_count_toward_the_stall() {
 		const CHILD: &str = "SPATIAL_MAKER_PAUSED_CHILD";
-		if std::env::var_os(CHILD).is_some() {
+		if let Some(resume) = std::env::var_os(CHILD) {
+			let resume = PathBuf::from(resume);
 			let stall = Stall::new(Duration::from_secs(3));
-			println!("waiting");
-			let mut byte = [0];
-			stall.limit(tokio::io::stdin().read_exact(&mut byte)).await.unwrap().unwrap();
+			std::fs::write(resume.with_extension("ready"), []).unwrap();
+			stall.limit(async {
+				while !resume.exists() {
+					tokio::time::sleep(TICK).await;
+				}
+			}).await.unwrap();
 			return;
 		}
 
-		let mut child = OwnGroup(
+		let dir = tempfile::tempdir().unwrap();
+		let resume = dir.path().join("resume");
+		let mut child = TestChild::spawn(
 			std::process::Command::new(std::env::current_exe().unwrap())
-				.args([
-					"decode::tests::stopped_time_does_not_count_toward_the_stall",
-					"--exact",
-					"--nocapture",
-				])
-				.env(CHILD, "1")
-				.process_group(0)
-				.stdin(Stdio::piped())
-				.stdout(Stdio::piped())
-				.spawn()
-				.unwrap(),
-		);
-		let stdout = std::io::BufReader::new(child.0.stdout.take().unwrap());
-		let (sender, lines) = std::sync::mpsc::channel();
-		std::thread::spawn(move || {
-			stdout.lines().map_while(Result::ok).try_for_each(|line| sender.send(line))
-		});
-		while !lines.recv_timeout(DEADLINE).expect("the child never started waiting").contains("waiting") {}
+				.args(["decode::tests::stopped_time_does_not_count_toward_the_stall", "--exact"])
+				.env(CHILD, &resume),
+		).unwrap();
+		while !resume.with_extension("ready").exists() {
+			assert!(child.try_wait().unwrap().is_none(), "the child exited before it was ready");
+			std::thread::sleep(TICK);
+		}
 
-		let group = format!("-{}", child.0.id());
+		let group = format!("-{}", child.id());
 		std::thread::sleep(Duration::from_millis(500));
 		signal("-STOP", &group);
 		std::thread::sleep(Duration::from_secs(4));
 		signal("-CONT", &group);
-		std::thread::sleep(Duration::from_millis(2500));
-		child.0.stdin.take().unwrap().write_all(b"x").unwrap();
+		std::thread::sleep(Duration::from_millis(2300));
+		std::fs::write(resume, []).unwrap();
 
-		let waited = std::time::Instant::now();
-		let status = loop {
-			if let Some(status) = child.0.try_wait().unwrap() {
-				break status;
-			}
-			assert!(waited.elapsed() < DEADLINE, "the child did not exit");
-			std::thread::sleep(TICK);
-		};
-		assert!(status.success(), "the pause was counted as a stall");
+		let output = child.wait_with_output().unwrap();
+		assert!(output.status.success(), "the pause was counted as a stall: {}", String::from_utf8_lossy(&output.stdout));
 	}
 
 	#[tokio::test]

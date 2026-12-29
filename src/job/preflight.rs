@@ -5,13 +5,14 @@ use super::spec::{Fullness, Job, Packing};
 use super::verify::TEXT_SUBTITLES;
 use crate::spatial_video::ColorTags;
 use serde_json::Value;
+use std::cell::Cell;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufRead, BufReader, ErrorKind};
+use std::io::{self, ErrorKind};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
-use std::process::{ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{ChildStdout, Command};
 
 const EYE_LIMIT: u64 = 8192;
 const PAST_THE_END: [&str; 2] = ["-read_intervals", "999999999%"];
@@ -265,11 +266,11 @@ fn packet_end(
 	Ok(output.stdout.filter(|_| output.status.success()))
 }
 
-fn latest_end(pipe: ChildStdout, advanced: &AtomicU64) -> io::Result<Option<f64>> {
+async fn latest_end(pipe: ChildStdout, advanced: &Cell<u64>) -> io::Result<Option<f64>> {
 	let mut latest: Option<f64> = None;
-	for line in BufReader::new(pipe).lines() {
-		let line = line?;
-		advanced.fetch_add(1, Ordering::SeqCst);
+	let mut lines = BufReader::new(pipe).lines();
+	while let Some(line) = lines.next_line().await? {
+		advanced.set(advanced.get() + 1);
 		let mut fields = line.split(',').map(|field| field.parse::<f64>().ok());
 		let [shown, decoded, duration] = [(); 3].map(|()| fields.next().flatten());
 		if let Some(time) = shown.or(decoded) {
@@ -343,8 +344,7 @@ fn check_stereo(job: &Job, video: &Video, watch: &Watch, progress: &mut Progress
 						"showinfo=checksum=0,select='gte(t,0)',scale={width}:{height}:flags=area,format=gray"
 					),
 				])
-				.args(["-f", "rawvideo", "pipe:1"])
-				.stderr(Stdio::piped()),
+				.args(["-f", "rawvideo", "pipe:1"]),
 			progress,
 			collect,
 		)?;

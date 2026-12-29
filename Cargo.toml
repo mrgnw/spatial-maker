@@ -84,6 +84,7 @@ version = "0.30"
 optional = true
 
 [dev-dependencies]
+libc = "0.2"
 tempfile = "3.8"
 
 [package.metadata.binstall]

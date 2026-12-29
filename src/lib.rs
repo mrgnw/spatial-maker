@@ -14,6 +14,9 @@ mod mov_end;
 pub mod output;
 pub mod fov;
 mod stall;
+#[cfg(test)]
+#[path = "../tests/common/mod.rs"]
+mod test_process;
 pub mod stereo;
 pub mod video;
 
