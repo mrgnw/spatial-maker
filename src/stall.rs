@@ -18,12 +18,14 @@ impl StallClock {
 		self.idle = Duration::ZERO;
 	}
 
-	pub fn tick(&mut self, resumed: &AtomicBool) {
-		self.idle += self.ticked.elapsed().min(LONGEST_COUNTED_TICK);
+	pub fn tick(&mut self, resumed: &AtomicBool) -> Duration {
+		let counted = self.ticked.elapsed().min(LONGEST_COUNTED_TICK);
+		self.idle += counted;
 		self.ticked = Instant::now();
 		if resumed.swap(false, Ordering::SeqCst) {
 			self.restart();
 		}
+		counted
 	}
 
 	pub fn idle(&self) -> Duration {

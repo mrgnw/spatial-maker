@@ -1,6 +1,8 @@
-use super::events::{emit, Failure, Progress, Reason};
+use super::encode::Encoded;
+use super::events::{emit, Failure, Phase, Progress, Reason};
 use super::preflight::{bit_depth, ffprobe, video_stream};
 use super::process::Watch;
+use super::spec::Job;
 use super::CONTRACT;
 use serde::Serialize;
 use serde_json::Value;
@@ -10,7 +12,7 @@ use std::path::Path;
 
 // ponytail: verify has no job file to carry stall_seconds; make it an option if a probe ever needs longer
 const STALL_SECONDS: u64 = 600;
-const TEXT_SUBTITLES: [&str; 3] = ["mov_text", "subrip", "text"];
+pub(super) const TEXT_SUBTITLES: [&str; 3] = ["mov_text", "subrip", "text"];
 
 #[derive(Serialize)]
 struct Report {
@@ -93,6 +95,48 @@ pub fn run(file: &Path, projection: Option<&str>, hfov: Option<f64>) -> i32 {
 	i32::from(!report.ok)
 }
 
+pub(super) fn bit_rate(file: &Path, watch: &Watch, progress: &mut Progress) -> Result<u64, Failure> {
+	let video = probe(file, watch, progress)?.video;
+	video
+		.bit_rate
+		.ok_or_else(|| Failure::new(Reason::EncodeFailed, "the encoded video has no bit rate"))
+}
+
+pub(super) fn check_encoded(
+	job: &Job,
+	encoded: &Encoded,
+	file: &Path,
+	watch: &Watch,
+) -> Result<String, Failure> {
+	let mut progress = Progress::start(Phase::Verify);
+	let contents = probe(file, watch, &mut progress)?;
+	let video = &contents.video;
+	let size = (video.eye_width, video.eye_height);
+	let expected_size = (Some(encoded.eye_width.into()), Some(encoded.eye_height.into()));
+	let checks = [
+		check_multiview(&contents),
+		Check::new(Reason::EyeSizeMismatch, size == expected_size, || {
+			format!("eye {size:?}, expected {expected_size:?}")
+		}),
+		Check::new(Reason::BitDepthLower, video.bit_depth >= Some(encoded.bit_depth), || {
+			format!("bit depth {:?}, source {}", video.bit_depth, encoded.bit_depth)
+		}),
+		Check::new(Reason::UnexpectedDecodedFrameCount, video.frames == Some(encoded.frames), || {
+			format!("{:?} frames, source {}", video.frames, encoded.frames)
+		}),
+		check_projection(video, job.projection.name(), job.hfov),
+	];
+	if let Some(failed) = checks.into_iter().find(|check| !check.ok) {
+		return Err(Failure::new(failed.reason, failed.detail.unwrap_or_default()));
+	}
+	let duration = contents
+		.video
+		.duration
+		.ok_or_else(|| Failure::new(Reason::InvalidProbeOutput, "the output has no duration"))?;
+	progress.finish();
+	Ok(duration)
+}
+
 fn report(contents: Result<Contents, Failure>, projection: Option<&str>, hfov: Option<f64>) -> Report {
 	let mut report = Report {
 		contract: CONTRACT,
@@ -170,12 +214,12 @@ fn check_projection(video: &Video, expected: &str, hfov: Option<f64>) -> Check {
 fn read(file: &Path) -> Result<Contents, Failure> {
 	let mut watch = Watch::install()?;
 	watch.set_stall_seconds(STALL_SECONDS);
-	let contents = probe(file, &watch);
+	let contents = probe(file, &watch, &mut Progress::silent());
 	watch.check_cancelled()?;
 	contents
 }
 
-fn probe(file: &Path, watch: &Watch) -> Result<Contents, Failure> {
+fn probe(file: &Path, watch: &Watch, progress: &mut Progress) -> Result<Contents, Failure> {
 	let unavailable = |detail: String| Failure::new(Reason::SourceUnavailable, detail);
 	let path = fs::canonicalize(file).map_err(|error| unavailable(error.to_string()))?;
 	if !path.is_file() {
@@ -183,7 +227,7 @@ fn probe(file: &Path, watch: &Watch) -> Result<Contents, Failure> {
 	}
 	File::open(&path).map_err(|error| unavailable(error.to_string()))?;
 
-	let probe = ffprobe(&path, watch, &mut Progress::silent())?;
+	let probe = ffprobe(&path, watch, progress)?;
 	let stream = video_stream(&probe)?;
 	let streams = probe["streams"].as_array().expect("video_stream found a list");
 	let of_type = |kind: &'static str| streams.iter().filter(move |stream| stream["codec_type"] == kind);

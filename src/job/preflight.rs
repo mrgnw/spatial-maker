@@ -1,6 +1,9 @@
 use super::events::{Failure, Progress, Reason};
 use super::process::{collect, Watch};
+use super::scratch::rename_without_replacing;
 use super::spec::{Fullness, Job, Packing};
+use super::verify::TEXT_SUBTITLES;
+use crate::spatial_video::ColorTags;
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, ErrorKind};
@@ -8,8 +11,11 @@ use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::{ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 const EYE_LIMIT: u64 = 8192;
+const PAST_THE_END: [&str; 2] = ["-read_intervals", "999999999%"];
+const SEEK_LIMIT: Duration = Duration::from_secs(30);
 const HDR_TRANSFERS: [&str; 2] = ["smpte2084", "arib-std-b67"];
 const SAMPLE_POSITIONS: [f64; 8] = [0.0, 0.5, 0.9, 0.25, 0.75, 0.1, 0.4, 0.6];
 const INFORMATIVE_SAMPLES: usize = 3;
@@ -22,17 +28,44 @@ const MIN_TEXTURED_BLOCKS: usize = 4;
 const MATCH_ERROR: f64 = 0.4;
 const MIN_MATCHED_SHARE: f64 = 0.15;
 
-struct Video {
+pub struct Video {
 	stream: u64,
-	duration: f64,
+	pub duration: f64,
+	pub color: ColorTags,
+	uncopied: Vec<String>,
 }
 
-pub fn check(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<(), Failure> {
+pub fn check(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Failure> {
 	check_paths(job)?;
 	std::env::set_var("TMPDIR", &job.work_dir);
 	let video = probe(job, watch, progress)?;
 	progress.advance(25.0);
-	check_stereo(job, &video, watch, progress)
+	check_stereo(job, &video, watch, progress)?;
+	if !video.uncopied.is_empty() {
+		return Err(Failure::new(
+			Reason::UnsupportedMode,
+			format!("this build cannot copy {} yet", video.uncopied.join(", ")),
+		));
+	}
+	Ok(video)
+}
+
+fn uncopied(probe: &Value) -> Vec<String> {
+	let count = |list: &str, wanted: fn(&Value) -> bool| {
+		probe[list].as_array().map_or(0, |items| items.iter().filter(|item| wanted(item)).count())
+	};
+	let is_text = |stream: &Value| {
+		stream["codec_name"].as_str().is_some_and(|codec| TEXT_SUBTITLES.contains(&codec))
+	};
+	[
+		("audio track", count("streams", |stream| stream["codec_type"] == "audio")),
+		("text subtitle track", count("streams", is_text)),
+		("chapter", count("chapters", |_| true)),
+	]
+	.into_iter()
+	.filter(|(_, found)| *found > 0)
+	.map(|(kind, found)| format!("{found} {kind}{}", if found == 1 { "" } else { "s" }))
+	.collect()
 }
 
 fn check_paths(job: &Job) -> Result<(), Failure> {
@@ -80,12 +113,16 @@ fn check_paths(job: &Job) -> Result<(), Failure> {
 }
 
 fn check_writable(job: &Job) -> Result<(), Failure> {
-	let trial = job.work_dir.join(format!("sm-write-test-{}", std::process::id()));
+	let [trial, moved] =
+		["write", "move"].map(|step| job.work_dir.join(format!("sm-{step}-test-{}", std::process::id())));
 	OpenOptions::new()
 		.write(true)
 		.create_new(true)
 		.open(&trial)
-		.and_then(|_| fs::remove_file(&trial))
+		.and_then(|_| {
+			rename_without_replacing(&trial, &moved).inspect_err(|_| drop(fs::remove_file(&trial)))
+		})
+		.and_then(|()| fs::remove_file(&moved))
 		.map_err(|error| {
 			let reason = match error.kind() {
 				ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => Reason::BadJob,
@@ -104,6 +141,7 @@ pub(super) fn ffprobe(path: &Path, watch: &Watch, progress: &mut Progress) -> Re
 				"error",
 				"-show_streams",
 				"-show_format",
+				"-show_chapters",
 				"-show_pixel_formats",
 				"-of",
 				"json",
@@ -161,6 +199,8 @@ fn probe(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Fai
 		let detail = format!("{bit_depth}-bit, transfer {transfer}");
 		return Err(Failure::new(Reason::UnsupportedVideoProperties, detail));
 	}
+	let color = ColorTags::from_ffprobe_stream(stream)
+		.map_err(|error| Failure::new(Reason::UnsupportedVideoProperties, error.to_string()))?;
 
 	let rotation = stream["side_data_list"]
 		.as_array()
@@ -182,6 +222,8 @@ fn probe(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Fai
 	Ok(Video {
 		stream: index,
 		duration,
+		color,
+		uncopied: uncopied(&probe),
 	})
 }
 
@@ -195,21 +237,32 @@ fn declared_seconds(container: &str, stream: &Value) -> Option<f64> {
 }
 
 fn last_packet_end(job: &Job, stream: u64, watch: &Watch, progress: &mut Progress) -> Result<f64, Failure> {
-	let invalid = |detail: &str| Failure::new(Reason::InvalidProbeOutput, detail);
+	match packet_end(job, stream, &PAST_THE_END, &watch.with_stall_limit(SEEK_LIMIT), progress) {
+		Ok(Some(end)) => return Ok(end),
+		Err(failure) if failure.reason != Reason::Stalled => return Err(failure),
+		_ => eprintln!("preflight: no packets after a seek to the end, reading them all"),
+	}
+	packet_end(job, stream, &[], watch, progress)?
+		.ok_or_else(|| Failure::new(Reason::InvalidProbeOutput, "cannot read the video packet times"))
+}
+
+fn packet_end(
+	job: &Job,
+	stream: u64,
+	interval: &[&str],
+	watch: &Watch,
+	progress: &mut Progress,
+) -> Result<Option<f64>, Failure> {
 	let output = watch.output(
 		Command::new("ffprobe")
 			.args(["-v", "error", "-select_streams", &stream.to_string()])
+			.args(interval)
 			.args(["-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0"])
 			.arg(&job.source),
 		progress,
 		latest_end,
 	)?;
-	if !output.status.success() {
-		return Err(invalid("ffprobe cannot read the video packets"));
-	}
-	output
-		.stdout
-		.ok_or_else(|| invalid("video packets have no times"))
+	Ok(output.stdout.filter(|_| output.status.success()))
 }
 
 fn latest_end(pipe: ChildStdout, advanced: &AtomicU64) -> io::Result<Option<f64>> {

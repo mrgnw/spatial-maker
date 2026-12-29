@@ -2,7 +2,7 @@ use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::ops::Range;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) const TIMESCALE: u32 = 90000;
 const MOOV_LIMIT: u64 = 256 << 20;
@@ -12,10 +12,14 @@ fn invalid(detail: &str) -> io::Error {
 	io::Error::new(io::ErrorKind::InvalidData, detail.to_string())
 }
 
-pub(crate) fn set_video_timing(path: &Path, durations: &[i64], length: u64) -> io::Result<()> {
+pub(crate) fn copy_path(path: &Path) -> PathBuf {
 	let mut name = OsString::from("sm-end-");
-	name.push(path.file_name().ok_or_else(|| invalid("no file name"))?);
-	let copy = path.with_file_name(name);
+	name.push(path.file_name().expect("a video path has a file name"));
+	path.with_file_name(name)
+}
+
+pub(crate) fn set_video_timing(path: &Path, durations: &[i64], length: u64) -> io::Result<()> {
+	let copy = copy_path(path);
 	let replaced = fs::copy(path, &copy)
 		.and_then(|_| rewrite(&copy, durations, length))
 		.and_then(|()| fs::rename(&copy, path));
