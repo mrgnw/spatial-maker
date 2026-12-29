@@ -19,6 +19,7 @@ extern "C" {
         color_transfer: i32,
         color_matrix: i32,
         color_full_range: bool,
+        bit_rate: i64,
         baseline_micrometers: u32,
         horizontal_fov_millidegrees: u32,
         disparity_adjustment: i32,
@@ -34,6 +35,7 @@ extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
+    fn spatial_writer_cancel(writer: *mut c_void);
     fn spatial_writer_finish(
         writer: *mut c_void,
         error: *mut c_char,
@@ -143,6 +145,7 @@ pub struct VideoFormat {
     pub pixel_format: PixelFormat,
     pub projection: Projection,
     pub color: ColorTags,
+    pub bit_rate: Option<u64>,
 }
 
 pub struct SpatialMetadata {
@@ -199,6 +202,8 @@ impl SpatialVideoWriter {
             _ => {}
         }
         assert!((-1.0..=1.0).contains(&metadata.disparity_adjustment));
+        let bit_rate = i64::try_from(format.bit_rate.unwrap_or(0))
+            .map_err(|_| SpatialError::Other("the bit rate is too large".to_string()))?;
         let output = path_to_cstring(output_path)?;
         let audio = audio_source.map(path_to_cstring).transpose()?;
         let mut cause = [0 as c_char; ERROR_CAPACITY];
@@ -214,6 +219,7 @@ impl SpatialVideoWriter {
                 format.color.transfer as i32,
                 format.color.matrix as i32,
                 format.color.full_range,
+                bit_rate,
                 (metadata.baseline_mm * 1000.0).round() as u32,
                 metadata
                     .horizontal_fov_degrees
@@ -337,10 +343,7 @@ impl SpatialVideoWriter {
 
 impl Drop for SpatialVideoWriter {
     fn drop(&mut self) {
-        let mut cause = [0 as c_char; ERROR_CAPACITY];
-        unsafe {
-            spatial_writer_finish(self.writer, cause.as_mut_ptr(), ERROR_CAPACITY);
-        }
+        unsafe { spatial_writer_cancel(self.writer) };
     }
 }
 

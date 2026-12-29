@@ -29,6 +29,7 @@ fn spatial_clip(dir: &Path) -> PathBuf {
 		pixel_format: PixelFormat::Nv12,
 		projection: Projection::HalfEquirectangular,
 		color: ColorTags::BT709,
+		bit_rate: None,
 	};
 	let metadata = SpatialMetadata {
 		horizontal_fov_degrees: Some(180.0),
