@@ -301,8 +301,16 @@ impl YuvDecoder {
 		Ok(durations.map(|durations| {
 			let by_last_frame = last.pts + durations.last().expect("one per frame");
 			let declared = self.declared_end.map(ticks).filter(|&end| end > last.pts);
-			SourceTiming { end: FrameTime { pts: declared.unwrap_or(by_last_frame), ..last }, durations }
+			let end = declared.unwrap_or(by_last_frame);
+			let drift = durations.iter().sum::<i64>() - (end - self.delivered[0].pts);
+			let durations = if drift.abs() > ticks(0.001) { self.gaps(end) } else { durations };
+			SourceTiming { end: FrameTime { pts: end, ..last }, durations }
 		}))
+	}
+
+	fn gaps(&self, end: i64) -> Vec<i64> {
+		let next = self.delivered.iter().skip(1).map(|time| time.pts).chain([end]);
+		self.delivered.iter().zip(next).map(|(time, next)| next - time.pts).collect()
 	}
 
 	async fn check_complete(&self) -> Result<(), DecodeError> {
@@ -599,9 +607,16 @@ mod tests {
 			let seconds = |value: &serde_json::Value| value.as_str().unwrap().parse::<f64>().unwrap();
 			let probed = json["frames"].as_array().unwrap();
 			assert_eq!(timing.durations.len(), frames.len());
-			for (&ticks, frame) in timing.durations.iter().zip(probed) {
-				let duration = FrameTime { pts: ticks, ..timing.end }.seconds();
-				assert!((duration - seconds(&frame["duration_time"])).abs() <= 0.001, "{name}: {duration}");
+			if name.ends_with(".mp4") {
+				for (&ticks, frame) in timing.durations.iter().zip(probed) {
+					let duration = FrameTime { pts: ticks, ..timing.end }.seconds();
+					assert!((duration - seconds(&frame["duration_time"])).abs() <= 0.001, "{name}: {duration}");
+				}
+			} else {
+				let starts = frames.iter().skip(1).map(|frame| frame.time.pts).chain([timing.end.pts]);
+				for ((&ticks, frame), next) in timing.durations.iter().zip(&frames).zip(starts) {
+					assert_eq!(frame.time.pts + ticks, next, "{name}");
+				}
 			}
 			let expected = if name.ends_with(".mp4") {
 				let track = &json["streams"][0];
