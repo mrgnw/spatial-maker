@@ -1,5 +1,8 @@
 #![cfg(all(target_os = "macos", feature = "coreml"))]
 
+mod common;
+
+use common::TestCommand;
 use spatial_maker::decode::{YuvDecoder, YuvFormat};
 use spatial_maker::eyes::EyeSplitter;
 use spatial_maker::job::{EyeOrder, Fullness, Packing};
@@ -29,7 +32,7 @@ enum Eyes {
 }
 
 fn run(command: &mut Command) -> Vec<u8> {
-	let output = command.output().unwrap();
+	let output = command.test_output().unwrap();
 	assert!(output.status.success(), "{command:?}: {}", String::from_utf8_lossy(&output.stderr));
 	output.stdout
 }

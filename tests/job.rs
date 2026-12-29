@@ -1,10 +1,11 @@
+mod common;
+
+use common::{TestChild, TestCommand};
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{BufRead, BufReader};
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -39,8 +40,8 @@ impl Sandbox {
 			.args(["-v", "error", "-f", "lavfi", "-i", filter])
 			.args(encoder)
 			.arg(&clip)
-			.status()
-			.unwrap();
+			.test_output()
+			.unwrap().status;
 		assert!(status.success(), "ffmpeg could not make {name}");
 		clip
 	}
@@ -73,7 +74,7 @@ impl Sandbox {
 	}
 
 	fn run(&self, job: &Value) -> Value {
-		result_of(&self.command(&job.to_string()).output().unwrap())
+		result_of(&self.command(&job.to_string()).test_output().unwrap())
 	}
 
 	fn fake_tool(&self, name: &str, script: &str) -> String {
@@ -132,14 +133,14 @@ fn assert_fails_in(phase: &str, result: &Value, reason: &str, detail: &str) {
 fn signal(name: &str, group: u32) {
 	let status = Command::new("kill")
 		.args([name, "--", &format!("-{group}")])
-		.status()
-		.unwrap();
+		.test_output()
+		.unwrap().status;
 	assert!(status.success());
 }
 
 #[test]
 fn contract_prints_one_line() {
-	let output = Command::new(BINARY).arg("contract").output().unwrap();
+	let output = Command::new(BINARY).arg("contract").test_output().unwrap();
 	assert_eq!(output.status.code(), Some(0));
 	let expected = format!(
 		"{{\"contract\":1,\"version\":\"{}\"}}\n",
@@ -158,7 +159,7 @@ fn usage_errors_exit_2_without_stdout() {
 		&["contract", "extra"],
 	];
 	for usage in usages {
-		let output = Command::new(BINARY).args(usage).output().unwrap();
+		let output = Command::new(BINARY).args(usage).test_output().unwrap();
 		assert_eq!(output.status.code(), Some(2), "{usage:?}");
 		assert!(output.stdout.is_empty(), "{usage:?}");
 	}
@@ -170,7 +171,7 @@ fn rejects_bad_job_files() {
 	let missing = Command::new(BINARY)
 		.args(["job", "run"])
 		.arg(sandbox.path.join("none.json"))
-		.output();
+		.test_output();
 	assert_fails(&result_of(&missing.unwrap()), "bad_job", "job file");
 
 	for (text, detail) in [
@@ -178,7 +179,7 @@ fn rejects_bad_job_files() {
 		("[]", "not a JSON object"),
 		(&" ".repeat(65537), "larger than 65536"),
 	] {
-		let output = sandbox.command(text).output().unwrap();
+		let output = sandbox.command(text).test_output().unwrap();
 		assert_fails(&result_of(&output), "bad_job", detail);
 	}
 }
@@ -390,7 +391,7 @@ fn without_a_video_duration_the_end_comes_from_the_video_packets() {
 		bytes[at] = b'X';
 	}
 	fs::write(&clip, bytes).unwrap();
-	let output = sandbox.command(&sandbox.job(&clip).to_string()).output().unwrap();
+	let output = sandbox.command(&sandbox.job(&clip).to_string()).test_output().unwrap();
 	assert_fails(&result_of(&output), "not_stereo", "blocks match");
 	let log = String::from_utf8(output.stderr).unwrap();
 	assert!(!log.contains("reading them all"), "{log}");
@@ -408,7 +409,7 @@ fn a_busy_child_that_advances_nothing_stalls_the_job() {
 	let output = sandbox
 		.command(&job.to_string())
 		.env("PATH", path)
-		.output()
+		.test_output()
 		.unwrap();
 	assert_fails(&result_of(&output), "stalled", "1 s");
 }
@@ -422,21 +423,15 @@ fn decoded_frames_hold_off_the_stall_and_keep_progress_coming() {
 	);
 	let mut job = sandbox.job(&sandbox.stereo_clip());
 	job["limits"]["stall_seconds"] = json!(2);
-	let mut child = sandbox
-		.command(&job.to_string())
-		.env("PATH", path)
-		.stdout(Stdio::piped())
-		.spawn()
-		.unwrap();
+	let mut child = TestChild::spawn(sandbox.command(&job.to_string()).env("PATH", path)).unwrap();
 	let mut last = Instant::now();
 	let mut longest_gap = Duration::ZERO;
 	let mut result = Value::Null;
-	for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+	child.read_stdout_lines(|line| {
 		longest_gap = longest_gap.max(last.elapsed());
 		last = Instant::now();
-		result = serde_json::from_str(&line.unwrap()).unwrap();
-	}
-	child.wait().unwrap();
+		result = serde_json::from_str(line).unwrap();
+	}).unwrap();
 	assert_fails(&result, "invalid_probe_output", "cannot decode");
 	assert!(longest_gap < Duration::from_secs(5), "{longest_gap:?}");
 }
@@ -475,7 +470,7 @@ fn a_stereo_clip_becomes_a_verified_spatial_video() {
 		.arg("verify")
 		.arg(&output)
 		.args(["--json", "--projection", "half_equirect", "--hfov", "180"])
-		.output()
+		.test_output()
 		.unwrap();
 	let report: Value = serde_json::from_slice(&verified.stdout).unwrap();
 	assert_eq!(report["ok"], true, "{report}");
@@ -549,7 +544,7 @@ fn outputs_over_a_limit_are_not_published() {
 
 impl Sandbox {
 	fn fake_decoder(&self, script: &str) -> String {
-		let real = Command::new("which").arg("ffmpeg").output().unwrap().stdout;
+		let real = Command::new("which").arg("ffmpeg").test_output().unwrap().stdout;
 		let real = String::from_utf8(real).unwrap();
 		self.fake_tool(
 			"ffmpeg",
@@ -566,27 +561,20 @@ impl Sandbox {
 	}
 
 	fn run_until_encoding(&self, job: &Value, act: impl FnOnce(u32)) -> Output {
-		let mut child = self
-			.command(&job.to_string())
-			.process_group(0)
-			.stdout(Stdio::piped())
-			.spawn()
-			.unwrap();
-		let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+		let mut child = TestChild::spawn(&mut self.command(&job.to_string())).unwrap();
+		let group = child.id();
 		let mut stdout = String::new();
 		let mut act = Some(act);
-		while let Some(line) = lines.next() {
-			let line = line.unwrap();
+		let status = child.read_stdout_lines(|line| {
 			if line.contains("\"encode\"") && !line.contains("\"pct\":0.0") {
 				if let Some(act) = act.take() {
-					act(child.id());
+					act(group);
 				}
 			}
-			stdout.push_str(&line);
-			stdout.push('\n');
-		}
+			stdout.push_str(line);
+		}).unwrap();
 		assert!(act.is_none(), "the encode was over too soon: {stdout}");
-		Output { status: child.wait().unwrap(), stdout: stdout.into_bytes(), stderr: Vec::new() }
+		Output { status, stdout: stdout.into_bytes(), stderr: Vec::new() }
 	}
 }
 
@@ -600,7 +588,7 @@ fn decoder_failures_are_reported_in_the_decode_phase() {
 		("exec sleep 30", "encode", "stalled", "2 s"),
 	] {
 		let path = sandbox.fake_decoder(script);
-		let output = sandbox.command(&job.to_string()).env("PATH", path).output().unwrap();
+		let output = sandbox.command(&job.to_string()).env("PATH", path).test_output().unwrap();
 		assert_fails_in(phase, &result_of(&output), reason, detail);
 		assert!(names_in(&sandbox.work_dir).is_empty(), "{reason}");
 	}
@@ -647,7 +635,7 @@ fn missing_tools_are_reported() {
 	let output = sandbox
 		.command(&job.to_string())
 		.env("PATH", &sandbox.work_dir)
-		.output()
+		.test_output()
 		.unwrap();
 	assert_fails(&result_of(&output), "tool_unavailable", "ffprobe");
 }
@@ -664,13 +652,7 @@ fn children_share_the_process_group_and_use_work_dir_for_temp_files() {
 		),
 	);
 	let job = sandbox.job(&sandbox.stereo_clip());
-	let child = sandbox
-		.command(&job.to_string())
-		.env("PATH", path)
-		.process_group(0)
-		.stdout(Stdio::piped())
-		.spawn()
-		.unwrap();
+	let child = TestChild::spawn(sandbox.command(&job.to_string()).env("PATH", path)).unwrap();
 	let group = child.id();
 	assert_fails(
 		&result_of(&child.wait_with_output().unwrap()),
@@ -684,6 +666,18 @@ fn children_share_the_process_group_and_use_work_dir_for_temp_files() {
 }
 
 #[test]
+fn either_pipe_left_open_after_the_tool_exits_stalls_the_job() {
+	let sandbox = Sandbox::new();
+	let mut job = sandbox.job(&sandbox.stereo_clip());
+	job["limits"]["stall_seconds"] = json!(1);
+	for script in ["sleep 6 2>/dev/null & exit 0", "sleep 6 >&2 & exit 0"] {
+		let path = sandbox.fake_tool("ffprobe", script);
+		let output = sandbox.command(&job.to_string()).env("PATH", path).test_output().unwrap();
+		assert_fails(&result_of(&output), "stalled", "1 s");
+	}
+}
+
+#[test]
 fn a_silent_child_stalls_the_job() {
 	let sandbox = Sandbox::new();
 	let path = sandbox.fake_tool("ffprobe", "exec sleep 30");
@@ -692,7 +686,7 @@ fn a_silent_child_stalls_the_job() {
 	let output = sandbox
 		.command(&job.to_string())
 		.env("PATH", path)
-		.output()
+		.test_output()
 		.unwrap();
 	assert_fails(&result_of(&output), "stalled", "1 s");
 }
@@ -703,13 +697,7 @@ fn signals_cancel_the_job() {
 		let sandbox = Sandbox::new();
 		let path = sandbox.fake_tool("ffprobe", "exec sleep 30");
 		let job = sandbox.job(&sandbox.stereo_clip());
-		let child = sandbox
-			.command(&job.to_string())
-			.env("PATH", path)
-			.process_group(0)
-			.stdout(Stdio::piped())
-			.spawn()
-			.unwrap();
+		let child = TestChild::spawn(sandbox.command(&job.to_string()).env("PATH", path)).unwrap();
 		sleep(Duration::from_secs(1));
 		signal(name, child.id());
 		assert_fails(
@@ -726,13 +714,7 @@ fn paused_time_does_not_count_as_a_stall() {
 	let path = sandbox.fake_tool("ffprobe", "sleep 0.6; exit 1");
 	let mut job = sandbox.job(&sandbox.stereo_clip());
 	job["limits"]["stall_seconds"] = json!(1);
-	let child = sandbox
-		.command(&job.to_string())
-		.env("PATH", path)
-		.process_group(0)
-		.stdout(Stdio::piped())
-		.spawn()
-		.unwrap();
+	let child = TestChild::spawn(sandbox.command(&job.to_string()).env("PATH", path)).unwrap();
 	sleep(Duration::from_millis(300));
 	signal("-STOP", child.id());
 	sleep(Duration::from_secs(3));

@@ -1,5 +1,8 @@
 #![cfg(all(target_os = "macos", feature = "coreml"))]
 
+mod common;
+
+use common::TestCommand;
 use serde_json::Value;
 use spatial_maker::decode::{FrameTime, SourceTiming};
 use spatial_maker::spatial_video::{
@@ -14,7 +17,7 @@ const HEIGHT: u32 = 250;
 const FRAMES: usize = 6;
 
 fn run(program: &str, args: &[&str]) -> Vec<u8> {
-    let output = Command::new(program).args(args).output().unwrap();
+	let output = Command::new(program).args(args).test_output().unwrap();
     assert!(
         output.status.success(),
         "{program} {args:?}: {}",
