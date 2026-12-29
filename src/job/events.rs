@@ -1,5 +1,6 @@
 use serde::Serialize;
 use std::io::Write;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 const DETAIL_LIMIT: usize = 1000;
@@ -10,22 +11,32 @@ const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(3);
 #[serde(rename_all = "snake_case")]
 pub enum Phase {
 	Preflight,
+	Decode,
+	Encode,
+	Verify,
 }
 
-#[derive(Serialize, Clone, Copy)]
+#[derive(Serialize, Clone, Copy, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
 	AlreadyMultiview,
 	BadJob,
+	BitDepthLower,
 	Cancelled,
+	EncodeFailed,
+	EyeSizeMismatch,
 	FilesystemError,
 	InternalError,
 	InvalidProbeOutput,
+	MediaDecodeError,
 	NotStereo,
 	OutputExists,
+	OutputLimit,
+	OutputSizeExceeded,
 	SourceUnavailable,
 	Stalled,
 	ToolUnavailable,
+	UnexpectedDecodedFrameCount,
 	UnexpectedMultiviewFormat,
 	UnexpectedProjection,
 	UnsupportedContract,
@@ -63,10 +74,23 @@ pub enum Event {
 		reason: Reason,
 		detail: String,
 	},
+	#[serde(rename = "result")]
+	Success {
+		ok: bool,
+		output: PathBuf,
+		eye_width: u32,
+		eye_height: u32,
+		frames: u64,
+		duration: String,
+	},
 }
 
 impl Event {
 	pub fn failure(phase: Phase, failure: Failure) -> Self {
+		let phase = match (phase, failure.reason) {
+			(Phase::Encode, Reason::MediaDecodeError | Reason::ToolUnavailable) => Phase::Decode,
+			_ => phase,
+		};
 		let detail = failure.detail.chars().take(DETAIL_LIMIT).collect();
 		Self::Result {
 			ok: false,
@@ -88,6 +112,7 @@ pub fn emit(event: &impl Serialize) {
 pub struct Progress {
 	phase: Option<Phase>,
 	pct: f64,
+	fps: Option<f64>,
 	written: Instant,
 }
 
@@ -101,6 +126,7 @@ impl Progress {
 		Self {
 			phase: Some(phase),
 			pct: 0.0,
+			fps: None,
 			written: Instant::now(),
 		}
 	}
@@ -109,6 +135,7 @@ impl Progress {
 		Self {
 			phase: None,
 			pct: 0.0,
+			fps: None,
 			written: Instant::now(),
 		}
 	}
@@ -119,6 +146,16 @@ impl Progress {
 		if self.written.elapsed() >= PROGRESS_INTERVAL {
 			self.write();
 		}
+	}
+
+	pub fn encoding(&mut self, pct: f64, fps: f64) {
+		self.fps = Some(fps);
+		self.advance(pct.max(self.pct));
+	}
+
+	pub fn finish(mut self) {
+		self.pct = 100.0;
+		self.write();
 	}
 
 	pub fn heartbeat(&mut self) {
@@ -132,7 +169,7 @@ impl Progress {
 			emit(&Event::Progress {
 				phase,
 				pct: self.pct,
-				fps: None,
+				fps: self.fps,
 			});
 		}
 		self.written = Instant::now();

@@ -33,7 +33,20 @@ pub enum Projection {
 	Fisheye,
 }
 
-#[allow(dead_code)]
+impl Projection {
+	const ALL: [Self; 4] = [Self::Rectilinear, Self::HalfEquirect, Self::Equirect, Self::Fisheye];
+
+	pub fn name(self) -> &'static str {
+		match self {
+			Self::Rectilinear => "rectilinear",
+			Self::HalfEquirect => "half_equirect",
+			Self::Equirect => "equirect",
+			Self::Fisheye => "fisheye",
+		}
+	}
+}
+
+#[derive(Clone)]
 pub struct Job {
 	pub source: PathBuf,
 	pub output: PathBuf,
@@ -109,12 +122,7 @@ impl Job {
 			("left_first", EyeOrder::LeftFirst),
 			("right_first", EyeOrder::RightFirst),
 		];
-		let projections = [
-			("rectilinear", Projection::Rectilinear),
-			("half_equirect", Projection::HalfEquirect),
-			("equirect", Projection::Equirect),
-			("fisheye", Projection::Fisheye),
-		];
+		let projections = Projection::ALL.map(|kind| (kind.name(), kind));
 		Ok(Self {
 			source: job.path("source")?,
 			output: job.path("output")?,

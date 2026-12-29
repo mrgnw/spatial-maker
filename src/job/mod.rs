@@ -1,14 +1,16 @@
+mod encode;
 mod events;
 mod preflight;
 mod process;
+mod scratch;
 mod spec;
 mod verify;
 
 use events::{emit, Event, Failure, Phase, Progress, Reason};
 use process::Watch;
+use scratch::Scratch;
 use spec::Job;
 pub use spec::{EyeOrder, Fullness, Packing};
-use std::convert::Infallible;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
 pub use verify::run as verify;
@@ -23,29 +25,51 @@ pub fn contract_line() -> String {
 }
 
 pub fn run(job_path: &Path) -> i32 {
-	let failure = match catch_unwind(AssertUnwindSafe(|| execute(job_path))) {
-		Ok(Ok(never)) => match never {},
-		Ok(Err(failure)) => failure,
-		Err(_) => Failure::new(Reason::InternalError, "spatial-maker panicked, see stderr"),
-	};
-	emit(&Event::failure(Phase::Preflight, failure));
-	1
+	let mut phase = Phase::Preflight;
+	let outcome = catch_unwind(AssertUnwindSafe(|| execute(job_path, &mut phase))).unwrap_or_else(|_| {
+		Err(Failure::new(
+			Reason::InternalError,
+			"spatial-maker panicked, see stderr",
+		))
+	});
+	match outcome {
+		Ok(success) => {
+			emit(&success);
+			0
+		}
+		Err(failure) => {
+			emit(&Event::failure(phase, failure));
+			1
+		}
+	}
 }
 
-fn execute(job_path: &Path) -> Result<Infallible, Failure> {
+fn execute(job_path: &Path, phase: &mut Phase) -> Result<Event, Failure> {
 	let mut watch = Watch::install()?;
-	let outcome = attempt(job_path, &mut watch);
-	watch.check_cancelled()?;
-	outcome
+	attempt(job_path, &mut watch, phase).map_err(|failure| watch.check_cancelled().err().unwrap_or(failure))
 }
 
-fn attempt(job_path: &Path, watch: &mut Watch) -> Result<Infallible, Failure> {
+fn attempt(job_path: &Path, watch: &mut Watch, phase: &mut Phase) -> Result<Event, Failure> {
 	let mut progress = Progress::start(Phase::Preflight);
 	let job = Job::load(job_path)?;
 	watch.set_stall_seconds(job.stall_seconds);
-	preflight::check(&job, watch, &mut progress)?;
-	Err(Failure::new(
-		Reason::UnsupportedMode,
-		"existing_stereo encoding is not implemented in this build",
-	))
+	let source = preflight::check(&job, watch, &mut progress)?;
+	progress.finish();
+
+	*phase = Phase::Encode;
+	let scratch = Scratch::new(&job.work_dir);
+	let encoded = encode::run(&job, source.color, source.duration, &scratch, watch)?;
+
+	*phase = Phase::Verify;
+	let duration = verify::check_encoded(&job, &encoded, scratch.video(), watch)?;
+	watch.check_cancelled()?;
+	scratch.publish(&job.output)?;
+	Ok(Event::Success {
+		ok: true,
+		output: job.output,
+		eye_width: encoded.eye_width,
+		eye_height: encoded.eye_height,
+		frames: encoded.frames,
+		duration,
+	})
 }

@@ -7,7 +7,7 @@ use std::fmt;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
@@ -109,6 +109,7 @@ struct Source {
 
 struct Stall {
 	limit: Duration,
+	steps: Arc<AtomicU64>,
 	resumed: Arc<AtomicBool>,
 	signal: SigId,
 }
@@ -118,7 +119,7 @@ impl Stall {
 		let resumed = Arc::<AtomicBool>::default();
 		let signal =
 			signal_hook::flag::register(SIGCONT, Arc::clone(&resumed)).expect("SIGCONT can be handled");
-		Self { limit, resumed, signal }
+		Self { limit, steps: Arc::default(), resumed, signal }
 	}
 
 	async fn limit<F: Future>(&self, work: F) -> Result<F::Output, DecodeError> {
@@ -126,6 +127,7 @@ impl Stall {
 		let mut clock = StallClock::start();
 		while clock.idle() < self.limit {
 			if let Ok(done) = tokio::time::timeout(TICK, &mut work).await {
+				self.steps.fetch_add(1, Ordering::SeqCst);
 				return Ok(done);
 			}
 			clock.tick(&self.resumed);
@@ -221,6 +223,10 @@ impl YuvDecoder {
 
 	pub fn format(&self) -> YuvFormat {
 		self.format
+	}
+
+	pub fn count_steps(&mut self, steps: Arc<AtomicU64>) {
+		self.stall.steps = steps;
 	}
 
 	pub fn timing(&self) -> Option<&SourceTiming> {
