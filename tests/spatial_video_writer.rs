@@ -53,6 +53,7 @@ fn format(pixel_format: PixelFormat) -> VideoFormat {
         pixel_format,
         projection: Projection::Rectilinear,
         color: ColorTags::BT709,
+        bit_rate: None,
     }
 }
 
@@ -385,6 +386,7 @@ fn hdr_side_by_side_source_keeps_color_depth_and_eyes() {
     let format = VideoFormat {
         projection: Projection::HalfEquirectangular,
         color: ColorTags::from_ffprobe_stream(&source_stream).unwrap(),
+        bit_rate: None,
         ..format(PixelFormat::P010)
     };
     let mut writer = SpatialVideoWriter::new(&path, None, &format, &with_fov(Some(180.0))).unwrap();
@@ -456,6 +458,7 @@ fn color_tags_come_from_the_caller() {
         let path = output_path(&dir, &format!("color-{index}.mov"));
         let format = VideoFormat {
             color: ColorTags::from_ffprobe_stream(color).unwrap(),
+            bit_rate: None,
             ..format(*pixel_format)
         };
         let eyes = write_yuv(&path, &format);
@@ -483,6 +486,7 @@ fn missing_color_tags_are_written_as_bt709() {
 	let path = output_path(&dir, "untagged.mov");
 	let format = VideoFormat {
 		color: ColorTags::from_ffprobe_stream(&serde_json::json!({})).unwrap(),
+		bit_rate: None,
 		..format(PixelFormat::P010)
 	};
 	write_yuv(&path, &format);
@@ -549,6 +553,7 @@ fn rgb_input_writes_bt709_and_refuses_other_matrices() {
     ] {
         let format = VideoFormat {
             color: ColorTags::from_ffprobe_stream(&color).unwrap(),
+            bit_rate: None,
             ..rgb
         };
         assert!(
@@ -894,4 +899,69 @@ fn a_time_that_does_not_advance_is_rejected() {
 		let error = writer.append_raw(&eye, &eye, at(index)).unwrap_err();
 		assert!(error.to_string().contains("is not after"), "{error}");
 	}
+}
+
+#[test]
+fn a_dropped_writer_leaves_no_file() {
+	let dir = tempfile::tempdir().unwrap();
+	let tone = output_path(&dir, "tone.m4a");
+	run(
+		"ffmpeg",
+		&["-v", "error", "-f", "lavfi", "-i", "sine=d=20", tone.to_str().unwrap()],
+	);
+	for audio in [None, Some(tone.as_path())] {
+		let path = output_path(&dir, "dropped.mov");
+		let format = format(PixelFormat::Nv12);
+		let eye = vec![128; format.pixel_format.frame_bytes(format.width, format.height)];
+		let mut writer =
+			SpatialVideoWriter::new(&path, audio, &format, &SpatialMetadata::default()).unwrap();
+		writer.append_raw(&eye, &eye, at(0)).unwrap();
+		drop(writer);
+		assert!(!path.exists(), "audio {audio:?}");
+	}
+}
+
+fn video_bit_rate(path: &Path) -> f64 {
+	probe(path)["bit_rate"].as_str().unwrap().parse().unwrap()
+}
+
+#[test]
+fn the_bit_rate_comes_from_the_caller() {
+	let dir = tempfile::tempdir().unwrap();
+	let [low, high] = [300_000, 3_000_000].map(|target| {
+		let path = output_path(&dir, &format!("{target}.mov"));
+		let format = VideoFormat {
+			bit_rate: Some(target),
+			..format(PixelFormat::Nv12)
+		};
+		let mut writer =
+			SpatialVideoWriter::new(&path, None, &format, &SpatialMetadata::default()).unwrap();
+		let mut noise = 1u32;
+		for index in 0..90 {
+			let eye: Vec<u8> = (0..format.pixel_format.frame_bytes(format.width, format.height))
+				.map(|_| {
+					noise = noise.wrapping_mul(1664525).wrapping_add(1013904223);
+					96 + (noise >> 26) as u8
+				})
+				.collect();
+			writer.append_raw(&eye, &eye, at(index)).unwrap();
+		}
+		writer.finish().unwrap();
+		video_bit_rate(&path)
+	});
+	assert!(low < 1_000_000.0 && high > 1_500_000.0 && high < 4_500_000.0, "{low} and {high}");
+}
+
+#[test]
+fn an_unknown_baseline_is_left_out() {
+	let dir = tempfile::tempdir().unwrap();
+	let path = output_path(&dir, "no_baseline.mov");
+	let metadata = SpatialMetadata {
+		baseline_mm: 0.0,
+		..with_fov(None)
+	};
+	write_yuv_with(&path, &format(PixelFormat::Nv12), &metadata);
+	let stream = probe(&path);
+	assert_two_views(&stream);
+	assert_eq!(side_data(&stream, "Stereo 3D")["baseline"], 0, "{stream}");
 }

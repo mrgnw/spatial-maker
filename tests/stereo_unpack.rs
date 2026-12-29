@@ -80,6 +80,7 @@ async fn unpack(
 		},
 		projection: Projection::Rectilinear,
 		color: ColorTags::BT709,
+		bit_rate: None,
 	};
 	let mut writer = SpatialVideoWriter::new(output, None, &format, &SpatialMetadata::default()).unwrap();
 	while let Some(frame) = decoder.next_frame().await.unwrap() {
