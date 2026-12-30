@@ -17,13 +17,15 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const STOP_WAIT: Duration = Duration::from_secs(2);
-const DISK_FULL: [&str; 2] = ["Code=-11807 ", "NSPOSIXErrorDomain Code=28 "];
+pub const DISK_FULL: [&str; 2] = ["Code=-11807 ", "NSPOSIXErrorDomain Code=28 "];
 
 pub struct Encoded {
 	pub eye_width: u32,
 	pub eye_height: u32,
 	pub bit_depth: u64,
 	pub frames: u64,
+	pub start: f64,
+	pub length: Option<f64>,
 }
 
 #[derive(Default)]
@@ -64,6 +66,7 @@ pub fn run(
 	job: &Job,
 	color: ColorTags,
 	duration: f64,
+	audio_start: Option<f64>,
 	scratch: &Scratch,
 	watch: &Watch,
 ) -> Result<Encoded, Failure> {
@@ -71,7 +74,7 @@ pub fn run(
 	let shared = Arc::<Shared>::default();
 	let worker = {
 		let (job, video, shared) = (job.clone(), scratch.video().to_path_buf(), Arc::clone(&shared));
-		thread::spawn(move || work(&job, color, video, &shared))
+		thread::spawn(move || work(&job, color, video, audio_start, &shared))
 	};
 
 	let mut running = Duration::ZERO;
@@ -108,7 +111,7 @@ pub fn run(
 	Ok(encoded)
 }
 
-fn check_size(job: &Job, scratch: &Scratch) -> Result<(), Failure> {
+pub fn check_size(job: &Job, scratch: &Scratch) -> Result<(), Failure> {
 	let bytes = scratch.video_bytes();
 	if bytes > job.max_output_bytes {
 		let detail = format!("{bytes} bytes written, limit {}", job.max_output_bytes);
@@ -134,14 +137,20 @@ fn check_bit_rate(
 	Ok(())
 }
 
-fn work(job: &Job, color: ColorTags, video: PathBuf, shared: &Shared) -> Result<Encoded, Failure> {
+fn work(
+	job: &Job,
+	color: ColorTags,
+	video: PathBuf,
+	audio_start: Option<f64>,
+	shared: &Shared,
+) -> Result<Encoded, Failure> {
 	let runtime = tokio::runtime::Builder::new_current_thread()
 		.enable_all()
 		.build()
 		.map_err(|error| Failure::new(Reason::InternalError, format!("runtime: {error}")))?;
 	runtime.block_on(async {
 		tokio::select! {
-			encoded = encode(job, color, video, shared) => encoded,
+			encoded = encode(job, color, video, audio_start, shared) => encoded,
 			() = shared.abandoned() => Err(Failure::new(Reason::InternalError, "the encoder was stopped")),
 		}
 	})
@@ -151,6 +160,7 @@ async fn encode(
 	job: &Job,
 	color: ColorTags,
 	video: PathBuf,
+	audio_start: Option<f64>,
 	shared: &Shared,
 ) -> Result<Encoded, Failure> {
 	let mut decoder = YuvDecoder::open(&job.source, Duration::MAX).await?;
@@ -189,6 +199,10 @@ async fn encode(
 	};
 	let mut writer = SpatialVideoWriter::new(&video, None, &format, &metadata).map_err(encode_failed)?;
 
+	if let Some(seconds) = audio_start {
+		writer.start_no_later_than(seconds);
+	}
+
 	let mut first = None;
 	let mut frames = 0;
 	while let Some(frame) = decoder.next_frame().await? {
@@ -200,10 +214,12 @@ async fn encode(
 		shared.encoded_ms.store((encoded * 1000.0) as u64, Ordering::SeqCst);
 		shared.frames.store(frames, Ordering::SeqCst);
 	}
+	let length = decoder.timing().zip(first).map(|(timing, first)| timing.end.seconds() - first);
 	match decoder.timing() {
 		Some(timing) => writer.finish_with(timing),
 		None => writer.finish(),
 	}
 	.map_err(encode_failed)?;
-	Ok(Encoded { eye_width, eye_height, bit_depth, frames })
+	let start = first.ok_or_else(|| Failure::new(Reason::MediaDecodeError, "no frame was decoded"))?;
+	Ok(Encoded { eye_width, eye_height, bit_depth, frames, start, length })
 }

@@ -19,6 +19,7 @@ final class SpatialVideoWriter {
 	var frameIndex: Int64 = 0
 	var lastTime: CMTime?
 	var audio: AudioPassthrough?
+	var latestStart: CMTime?
 
 	init(
 		outputURL: URL, audioSourceURL: URL?, width: Int, height: Int,
@@ -81,7 +82,7 @@ final class SpatialVideoWriter {
 		]
 		if lastTime == nil {
 			let audioStart = audio?.read()
-			writer.startSession(atSourceTime: audioStart.map { min($0, time) } ?? time)
+			writer.startSession(atSourceTime: [latestStart, audioStart, time].compactMap { $0 }.min()!)
 			audio?.feed()
 		}
 		try waitUntilReady()
@@ -455,6 +456,13 @@ public func spatialWriterAppend(
 			return -2
 		}
 	}
+}
+
+@_cdecl("spatial_writer_start_no_later_than")
+public func spatialWriterStartNoLaterThan(_ writerPtr: UnsafeMutableRawPointer, _ ticks: Int64) {
+	guard #available(macOS 14.0, *) else { return }
+	let writer = Unmanaged<SpatialVideoWriter>.fromOpaque(writerPtr).takeUnretainedValue()
+	writer.latestStart = CMTime(value: ticks, timescale: movieTimeScale)
 }
 
 @_cdecl("spatial_writer_cancel")

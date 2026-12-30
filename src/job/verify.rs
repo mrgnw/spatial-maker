@@ -1,9 +1,11 @@
+use super::audio::AudioTrack;
 use super::encode::Encoded;
 use super::events::{emit, Failure, Phase, Progress, Reason};
 use super::preflight::{bit_depth, ffprobe, video_stream};
 use super::process::Watch;
 use super::spec::Job;
 use super::CONTRACT;
+use crate::mov_end::TIMESCALE;
 use serde::Serialize;
 use serde_json::Value;
 use std::fs::{self, File};
@@ -49,7 +51,7 @@ struct Video {
 }
 
 #[derive(Serialize)]
-struct Audio {
+pub(super) struct Audio {
 	codec: Option<String>,
 	packets: Option<u64>,
 	language: String,
@@ -105,6 +107,7 @@ pub(super) fn bit_rate(file: &Path, watch: &Watch, progress: &mut Progress) -> R
 pub(super) fn check_encoded(
 	job: &Job,
 	encoded: &Encoded,
+	audio: &[AudioTrack],
 	file: &Path,
 	watch: &Watch,
 ) -> Result<String, Failure> {
@@ -126,15 +129,55 @@ pub(super) fn check_encoded(
 		}),
 		check_projection(video, job.projection.name(), job.hfov),
 	];
-	if let Some(failed) = checks.into_iter().find(|check| !check.ok) {
+	if let Some(failed) = checks.into_iter().chain(check_audio(&contents.audio, audio)).find(|check| !check.ok) {
 		return Err(Failure::new(failed.reason, failed.detail.unwrap_or_default()));
 	}
-	let duration = contents
-		.video
-		.duration
+	// ffprobe counts the reorder delay into the duration of a video that starts late
+	let late_length = encoded.length.filter(|_| audio.iter().any(|track| track.offset_ms < 0.0));
+	let duration = late_length
+		.map(|seconds| reduced((seconds * f64::from(TIMESCALE)).round() as u64, TIMESCALE.into()))
+		.or(contents.video.duration)
 		.ok_or_else(|| Failure::new(Reason::InvalidProbeOutput, "the output has no duration"))?;
 	progress.finish();
 	Ok(duration)
+}
+
+fn check_audio(found: &[Audio], expected: &[AudioTrack]) -> Vec<Check> {
+	let mut checks = vec![Check::new(Reason::AudioMissing, found.len() == expected.len(), || {
+		format!("{} audio tracks, source {}", found.len(), expected.len())
+	})];
+	for (index, (found, expected)) in found.iter().zip(expected).enumerate() {
+		let codec = found.codec.as_deref();
+		let same_media = match expected.packets {
+			Some(packets) => codec == Some(&expected.codec) && found.packets == Some(packets),
+			None => codec == Some("aac"),
+		};
+		checks.extend([
+			Check::new(Reason::AudioChanged, same_media, || {
+				format!(
+					"audio track {index}: {codec:?} with {:?} packets, source {} with {:?}",
+					found.packets, expected.codec, expected.packets
+				)
+			}),
+			Check::new(Reason::AudioLanguageMissing, found.language == expected.language, || {
+				format!("audio track {index}: language {}, source {}", found.language, expected.language)
+			}),
+			Check::new(Reason::AudioNameMissing, expected.name.is_none() || found.name == expected.name, || {
+				format!("audio track {index}: name {:?}, source {:?}", found.name, expected.name)
+			}),
+			Check::new(
+				Reason::UnexpectedAudioTimeline,
+				found.offset_ms.is_some_and(|found| (found - expected.offset_ms).abs() <= 1.0),
+				|| {
+					format!(
+						"audio track {index}: starts {:?} ms after the video, source {:.3}",
+						found.offset_ms, expected.offset_ms
+					)
+				},
+			),
+		]);
+	}
+	checks
 }
 
 fn report(contents: Result<Contents, Failure>, projection: Option<&str>, hfov: Option<f64>) -> Report {
@@ -314,7 +357,7 @@ fn audio_track(audio: &Value, video: &Value) -> Audio {
 	}
 }
 
-fn text(value: &Value) -> Option<String> {
+pub(super) fn text(value: &Value) -> Option<String> {
 	value
 		.as_str()
 		.filter(|text| *text != "unknown")
@@ -331,18 +374,21 @@ fn fraction(value: &Value) -> Option<(u64, u64)> {
 	Some((numerator.parse().ok()?, denominator))
 }
 
-fn start_seconds(stream: &Value) -> Option<f64> {
+pub(super) fn start_seconds(stream: &Value) -> Option<f64> {
 	let (numerator, denominator) = fraction(&stream["time_base"])?;
 	Some(stream["start_pts"].as_i64()? as f64 * numerator as f64 / denominator as f64)
+}
+
+fn reduced(numerator: u64, denominator: u64) -> String {
+	let (mut divisor, mut remainder) = (numerator, denominator);
+	while remainder > 0 {
+		(divisor, remainder) = (remainder, divisor % remainder);
+	}
+	format!("{}/{}", numerator / divisor, denominator / divisor)
 }
 
 fn duration(stream: &Value) -> Option<String> {
 	let (numerator, denominator) = fraction(&stream["time_base"])?;
 	let ticks = stream["duration_ts"].as_u64().filter(|ticks| *ticks > 0)?;
-	let numerator = ticks.checked_mul(numerator)?;
-	let (mut divisor, mut remainder) = (numerator, denominator);
-	while remainder > 0 {
-		(divisor, remainder) = (remainder, divisor % remainder);
-	}
-	Some(format!("{}/{}", numerator / divisor, denominator / divisor))
+	Some(reduced(ticks.checked_mul(numerator)?, denominator))
 }
