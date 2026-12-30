@@ -13,6 +13,7 @@ pub enum Phase {
 	Preflight,
 	Decode,
 	Encode,
+	Mux,
 	Verify,
 }
 
@@ -20,6 +21,10 @@ pub enum Phase {
 #[serde(rename_all = "snake_case")]
 pub enum Reason {
 	AlreadyMultiview,
+	AudioChanged,
+	AudioLanguageMissing,
+	AudioMissing,
+	AudioNameMissing,
 	BadJob,
 	BitDepthLower,
 	Cancelled,
@@ -29,6 +34,7 @@ pub enum Reason {
 	InternalError,
 	InvalidProbeOutput,
 	MediaDecodeError,
+	MuxFailed,
 	NotStereo,
 	OutputExists,
 	OutputLimit,
@@ -36,6 +42,7 @@ pub enum Reason {
 	SourceUnavailable,
 	Stalled,
 	ToolUnavailable,
+	UnexpectedAudioTimeline,
 	UnexpectedDecodedFrameCount,
 	UnexpectedMultiviewFormat,
 	UnexpectedProjection,

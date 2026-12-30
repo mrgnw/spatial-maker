@@ -39,8 +39,12 @@ impl Scratch {
         &self.video
     }
 
-    fn files(&self) -> [PathBuf; 2] {
-        [self.video.clone(), mov_end::copy_path(&self.video)]
+    pub fn audio(&self) -> PathBuf {
+        self.video.with_extension("audio.mov")
+    }
+
+    fn files(&self) -> [PathBuf; 3] {
+        [self.video.clone(), mov_end::copy_path(&self.video), self.audio()]
     }
 
     pub fn video_bytes(&self) -> u64 {

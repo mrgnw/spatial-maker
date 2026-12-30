@@ -21,7 +21,7 @@ pub(crate) fn copy_path(path: &Path) -> PathBuf {
 pub(crate) fn set_video_timing(path: &Path, durations: &[i64], length: u64) -> io::Result<()> {
 	let copy = copy_path(path);
 	let replaced = fs::copy(path, &copy)
-		.and_then(|_| rewrite(&copy, durations, length))
+		.and_then(|_| rewrite(&copy, |moov| patch(moov, durations, length)))
 		.and_then(|()| fs::rename(&copy, path));
 	if replaced.is_err() {
 		let _ = fs::remove_file(&copy);
@@ -29,7 +29,199 @@ pub(crate) fn set_video_timing(path: &Path, durations: &[i64], length: u64) -> i
 	replaced
 }
 
-fn rewrite(path: &Path, durations: &[i64], length: u64) -> io::Result<()> {
+pub(crate) struct AudioEdit<'a> {
+	pub delay: f64,
+	pub language: &'a str,
+	pub name: Option<&'a str>,
+}
+
+pub(crate) fn add_audio_tracks(video: &Path, audio: &Path, edits: &[AudioEdit]) -> io::Result<()> {
+	let mut source = fs::File::open(audio)?;
+	let (from, mut source_moov) = (top_box(&mut source, b"mdat")?, Vec::new());
+	let found = top_box(&mut source, b"moov")?;
+	read_range(&mut source, &found.all, &mut source_moov)?;
+
+	let mut file = OpenOptions::new().read(true).write(true).open(video)?;
+	let old = top_box(&mut file, b"moov")?.all;
+	if old.end != file.metadata()?.len() {
+		return Err(invalid("the movie header is not at the end of the file"));
+	}
+	let mut moov = Vec::new();
+	read_range(&mut file, &old, &mut moov)?;
+
+	let length = from.payload.end - from.payload.start;
+	file.seek(SeekFrom::Start(old.start))?;
+	file.write_all(&1u32.to_be_bytes())?;
+	file.write_all(b"mdat")?;
+	file.write_all(&(length + 16).to_be_bytes())?;
+	source.seek(SeekFrom::Start(from.payload.start))?;
+	if io::copy(&mut (&mut source).take(length), &mut file)? != length {
+		return Err(invalid("the audio data ended early"));
+	}
+
+	let moved = (old.start + 16).wrapping_sub(from.payload.start);
+	move_tracks(&mut moov, &source_moov, moved, edits)?;
+	file.write_all(&moov)?;
+	file.sync_all()
+}
+
+struct TopBox {
+	all: Range<u64>,
+	payload: Range<u64>,
+}
+
+fn top_box(file: &mut fs::File, name: &[u8; 4]) -> io::Result<TopBox> {
+	let file_size = file.metadata()?.len();
+	let mut at = 0;
+	while at + 8 <= file_size {
+		let mut header = [0; 16];
+		file.seek(SeekFrom::Start(at))?;
+		file.read_exact(&mut header[..8])?;
+		let mut size = u64::from(read_u32(&header, 0));
+		let mut header_size = 8;
+		if size == 1 {
+			file.read_exact(&mut header[8..])?;
+			size = u64::from_be_bytes(header[8..].try_into().unwrap());
+			header_size = 16;
+		}
+		if size < header_size || size > file_size - at {
+			break;
+		}
+		if &header[4..8] == name {
+			return Ok(TopBox { all: at..at + size, payload: at + header_size..at + size });
+		}
+		at += size;
+	}
+	Err(invalid(&format!("no {} box", String::from_utf8_lossy(name))))
+}
+
+fn read_range(file: &mut fs::File, range: &Range<u64>, into: &mut Vec<u8>) -> io::Result<()> {
+	let size = range.end - range.start;
+	if size > MOOV_LIMIT {
+		return Err(invalid("the movie header is too large"));
+	}
+	into.resize(size as usize, 0);
+	file.seek(SeekFrom::Start(range.start))?;
+	file.read_exact(into)
+}
+
+fn move_tracks(moov: &mut Vec<u8>, source: &[u8], moved: u64, edits: &[AudioEdit]) -> io::Result<()> {
+	let mvhd = child(moov, &(0..moov.len()), b"mvhd")?;
+	let source_mvhd = child(source, &(0..source.len()), b"mvhd")?;
+	for (data, header) in [(&moov[..], &mvhd), (source, &source_mvhd)] {
+		if read_u32(data, Field::new(data, header, 20, 28).at) != TIMESCALE {
+			return Err(invalid("unexpected timescale"));
+		}
+	}
+	let next_id = mvhd.end - 4;
+	let audio = children(source, &(0..source.len()))
+		.into_iter()
+		.filter(|(name, trak)| name == b"trak" && handler(source, trak).is_ok_and(|kind| &kind == b"soun"));
+	for (index, (_, range)) in audio.enumerate() {
+		let mut trak = source[range].to_vec();
+		let id = read_u32(moov, next_id);
+		let tkhd = child(&trak, &(0..trak.len()), b"tkhd")?;
+		let id_at = Field::new(&trak, &tkhd, 20, 28).at;
+		write_u32(&mut trak, id_at, id);
+		write_u32(moov, next_id, id + 1);
+		move_chunks(&mut trak, moved)?;
+		if let Some(edit) = edits.get(index) {
+			set_language(&mut trak, edit.language)?;
+			delay_track(&mut trak, (edit.delay * f64::from(TIMESCALE)).round() as u32)?;
+			if let Some(name) = edit.name {
+				add_name(&mut trak, name)?;
+			}
+		}
+		let duration = Field::new(&trak, &child(&trak, &(0..trak.len()), b"tkhd")?, 28, 36).get(&trak);
+		let longest = Field::new(moov, &mvhd, 24, 32);
+		let longest_duration = longest.get(moov).max(duration);
+		longest.set(moov, longest_duration)?;
+		moov.extend_from_slice(&trak);
+		let size = read_u32(moov, 0) as usize + trak.len();
+		write_u32(moov, 0, u32::try_from(size).map_err(|_| invalid("the movie header is too large"))?);
+	}
+	Ok(())
+}
+
+fn splice(data: &mut Vec<u8>, parents: &[usize], old: Range<usize>, new: &[u8]) -> io::Result<()> {
+	let grown = new.len() as i64 - old.len() as i64;
+	data.splice(old, new.iter().copied());
+	for &start in parents {
+		let size = i64::from(read_u32(data, start)) + grown;
+		write_u32(data, start, u32::try_from(size).map_err(|_| invalid("the movie header is too large"))?);
+	}
+	Ok(())
+}
+
+fn move_chunks(trak: &mut Vec<u8>, moved: u64) -> io::Result<()> {
+	let mdia = child(trak, &(0..trak.len()), b"mdia")?;
+	let minf = child(trak, &mdia, b"minf")?;
+	let stbl = child(trak, &minf, b"stbl")?;
+	let (table, width) = match find(trak, &stbl, b"co64") {
+		Some(table) => (table, 8),
+		None => (child(trak, &stbl, b"stco")?, 4),
+	};
+	let count = read_u32(trak, table.start + 12) as usize;
+	if count > (table.len() - 16) / width {
+		return Err(invalid("a chunk table is shorter than its entry count"));
+	}
+	let mut new = Vec::with_capacity(16 + count * 8);
+	new.extend((16 + count as u32 * 8).to_be_bytes());
+	new.extend(b"co64");
+	new.extend([0; 4]);
+	new.extend((count as u32).to_be_bytes());
+	for entry in trak[table.start + 16..table.start + 16 + count * width].chunks(width) {
+		let offset = entry.iter().fold(0, |value, &byte| value << 8 | u64::from(byte));
+		new.extend(offset.wrapping_add(moved).to_be_bytes());
+	}
+	splice(trak, &[0, mdia.start, minf.start, stbl.start], table, &new)
+}
+
+fn delay_track(trak: &mut Vec<u8>, ticks: u32) -> io::Result<()> {
+	if ticks == 0 {
+		return Ok(());
+	}
+	let edts = child(trak, &(0..trak.len()), b"edts")?;
+	let elst = child(trak, &edts, b"elst")?;
+	if trak[elst.start + 8] != 0 {
+		return Err(invalid("unexpected edit list version"));
+	}
+	let tkhd = child(trak, &(0..trak.len()), b"tkhd")?;
+	let duration = Field::new(trak, &tkhd, 28, 36);
+	let longer = duration.get(trak) + u64::from(ticks);
+	duration.set(trak, longer)?;
+	let count = read_u32(trak, elst.start + 12);
+	write_u32(trak, elst.start + 12, count + 1);
+	let empty = [ticks.to_be_bytes(), [0xff; 4], 0x1_0000u32.to_be_bytes()].concat();
+	splice(trak, &[0, edts.start, elst.start], elst.start + 16..elst.start + 16, &empty)
+}
+
+// the MOV muxer only writes languages that have a Macintosh code
+fn set_language(trak: &mut [u8], language: &str) -> io::Result<()> {
+	let letters = language.as_bytes();
+	if letters.len() != 3 || !letters.iter().all(u8::is_ascii_lowercase) {
+		return Ok(());
+	}
+	let packed = letters.iter().fold(0u16, |packed, letter| packed << 5 | u16::from(letter - 0x60));
+	let mdhd = child(trak, &child(trak, &(0..trak.len()), b"mdia")?, b"mdhd")?;
+	let at = mdhd.start + if trak[mdhd.start + 8] == 1 { 40 } else { 28 };
+	trak[at..at + 2].copy_from_slice(&packed.to_be_bytes());
+	Ok(())
+}
+
+fn add_name(trak: &mut Vec<u8>, name: &str) -> io::Result<()> {
+	let size = u32::try_from(name.len() + 16).map_err(|_| invalid("a track name is too long"))?;
+	let udta = [&size.to_be_bytes()[..], b"udta", &(size - 8).to_be_bytes(), b"name", name.as_bytes()].concat();
+	let old = find(trak, &(0..trak.len()), b"udta").unwrap_or(trak.len()..trak.len());
+	splice(trak, &[0], old, &udta)
+}
+
+fn handler(moov: &[u8], trak: &Range<usize>) -> io::Result<[u8; 4]> {
+	let hdlr = child(moov, &child(moov, trak, b"mdia")?, b"hdlr")?;
+	Ok(moov[hdlr.start + 16..hdlr.start + 20].try_into().unwrap())
+}
+
+fn rewrite(path: &Path, change: impl FnOnce(&mut Vec<u8>) -> io::Result<()>) -> io::Result<()> {
 	let mut file = OpenOptions::new().read(true).write(true).open(path)?;
 	let file_size = file.metadata()?.len();
 	let mut at = 0;
@@ -53,7 +245,7 @@ fn rewrite(path: &Path, durations: &[i64], length: u64) -> io::Result<()> {
 	let mut moov = vec![0; moov_size];
 	file.seek(SeekFrom::Start(at))?;
 	file.read_exact(&mut moov)?;
-	patch(&mut moov, durations, length)?;
+	change(&mut moov)?;
 	file.seek(SeekFrom::Start(at))?;
 	file.write_all(&moov)?;
 	file.set_len(at + moov.len() as u64)?;

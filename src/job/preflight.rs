@@ -1,3 +1,4 @@
+use super::audio::{self, AudioSource};
 use super::events::{Failure, Progress, Reason};
 use super::process::{collect, Watch};
 use super::scratch::rename_without_replacing;
@@ -33,6 +34,7 @@ pub struct Video {
 	stream: u64,
 	pub duration: f64,
 	pub color: ColorTags,
+	pub audio: Vec<AudioSource>,
 	uncopied: Vec<String>,
 }
 
@@ -59,7 +61,6 @@ fn uncopied(probe: &Value) -> Vec<String> {
 		stream["codec_name"].as_str().is_some_and(|codec| TEXT_SUBTITLES.contains(&codec))
 	};
 	[
-		("audio track", count("streams", |stream| stream["codec_type"] == "audio")),
 		("text subtitle track", count("streams", is_text)),
 		("chapter", count("chapters", |_| true)),
 	]
@@ -224,6 +225,7 @@ fn probe(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Fai
 		stream: index,
 		duration,
 		color,
+		audio: audio::sources(&probe),
 		uncopied: uncopied(&probe),
 	})
 }

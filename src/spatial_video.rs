@@ -35,6 +35,7 @@ extern "C" {
         error: *mut c_char,
         error_capacity: usize,
     ) -> i32;
+    fn spatial_writer_start_no_later_than(writer: *mut c_void, ticks: i64);
     fn spatial_writer_cancel(writer: *mut c_void);
     fn spatial_writer_finish(
         writer: *mut c_void,
@@ -294,6 +295,12 @@ impl SpatialVideoWriter {
         let first = self.times.map_or(time, |(first, _)| first);
         self.times = Some((first, time));
         Ok(())
+    }
+
+    pub fn start_no_later_than(&mut self, seconds: f64) {
+        assert!(self.times.is_none(), "the video has started");
+        let ticks = (seconds * f64::from(mov_end::TIMESCALE)).round() as i64;
+        unsafe { spatial_writer_start_no_later_than(self.writer, ticks) }
     }
 
     pub fn finish_with(mut self, timing: &SourceTiming) -> SpatialResult<()> {

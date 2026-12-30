@@ -113,6 +113,7 @@ fn result_of(output: &Output) -> Value {
 	if ok {
 		let mut phases: Vec<&str> = lines.iter().map(|line| line["phase"].as_str().unwrap()).collect();
 		phases.dedup();
+		phases.retain(|phase| *phase != "mux");
 		assert_eq!(phases, ["preflight", "encode", "verify"]);
 	}
 	result
@@ -515,8 +516,7 @@ fn sources_with_tracks_that_would_be_lost_are_refused() {
 	let chapters = sandbox.path.join("chapters.txt");
 	fs::write(&chapters, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=1\ntitle=one\n").unwrap();
 	let (subtitles, chapters) = (subtitles.to_str().unwrap(), chapters.to_str().unwrap());
-	let cases: [(&str, &[&str], &str); 3] = [
-		("audio.mp4", &["-f", "lavfi", "-i", "sine=d=1"], "1 audio track "),
+	let cases: [(&str, &[&str], &str); 2] = [
 		("subtitles.mkv", &["-i", subtitles, "-c:s", "srt"], "1 text subtitle track "),
 		("chapters.mp4", &["-i", chapters, "-map_chapters", "1"], "1 chapter "),
 	];
@@ -724,4 +724,158 @@ fn paused_time_does_not_count_as_a_stall() {
 		"invalid_probe_output",
 		"ffprobe",
 	);
+}
+
+struct Track {
+	codec: String,
+	language: String,
+	name: Option<String>,
+	packets: u64,
+	offset: f64,
+}
+
+fn audio_tracks(path: &Path) -> Vec<Track> {
+	let output = Command::new("ffprobe")
+		.args(["-v", "error", "-count_packets", "-show_streams", "-of", "json"])
+		.arg(path)
+		.output()
+		.unwrap();
+	let probe: Value = serde_json::from_slice(&output.stdout).unwrap();
+	let streams = probe["streams"].as_array().unwrap();
+	let start = |stream: &Value| stream["start_time"].as_str().unwrap().parse::<f64>().unwrap();
+	let video = streams.iter().find(|stream| stream["codec_type"] == "video").map(start).unwrap();
+	streams
+		.iter()
+		.filter(|stream| stream["codec_type"] == "audio")
+		.map(|stream| {
+			let tags = &stream["tags"];
+			Track {
+				codec: stream["codec_name"].as_str().unwrap().into(),
+				language: tags["language"].as_str().unwrap_or("und").into(),
+				name: tags["name"].as_str().or(tags["title"].as_str()).map(str::to_owned),
+				packets: stream["nb_read_packets"].as_str().unwrap().parse().unwrap(),
+				offset: start(stream) - video,
+			}
+		})
+		.collect()
+}
+
+impl Sandbox {
+	fn clip_with_audio(&self, name: &str, tracks: usize, video_delay: &str, audio_delay: &str, options: &[&str]) -> PathBuf {
+		let clip = self.path.join(name);
+		let mut command = Command::new("ffmpeg");
+		command.args(["-v", "error", "-itsoffset", video_delay, "-f", "lavfi", "-i", STEREO_SBS]);
+		for _ in 0..tracks {
+			command.args(["-itsoffset", audio_delay, "-f", "lavfi", "-i", "sine=r=48000:d=1"]);
+		}
+		for input in 0..=tracks {
+			command.args(["-map", &input.to_string()]);
+		}
+		let status = command.args(["-pix_fmt", "yuv420p"]).args(options).arg(&clip).status().unwrap();
+		assert!(status.success(), "ffmpeg could not make {name}");
+		clip
+	}
+
+	fn convert(&self, source: &Path) -> (Vec<Track>, Vec<Track>) {
+		let result = self.run(&self.job(source));
+		assert_eq!(result["ok"], true, "{result}");
+		assert_eq!(result["frames"], 24, "{result}");
+		assert_eq!(names_in(&self.work_dir), ["spatial.mov"]);
+		let (before, after) = (audio_tracks(source), audio_tracks(&self.work_dir.join("spatial.mov")));
+		assert_eq!(before.len(), after.len());
+		for (before, after) in before.iter().zip(&after) {
+			assert!((before.offset - after.offset).abs() <= 0.001, "{} {}", before.offset, after.offset);
+		}
+		(before, after)
+	}
+}
+
+#[test]
+fn every_audio_track_is_copied_with_its_language_and_name() {
+	let sandbox = Sandbox::new();
+	let options = [
+		"-c:a:0", "aac", "-c:a:1", "ac3", "-c:a:2", "eac3", "-c:a:3", "alac",
+		"-metadata:s:a:0", "language=ger", "-metadata:s:a:0", "title=Main mix",
+		"-metadata:s:a:1", "language=deu",
+		"-metadata:s:a:2", "language=fre",
+		"-metadata:s:a:3", "language=jpn", "-metadata:s:a:3", "title=Commentary ö",
+	];
+	let (before, after) = sandbox.convert(&sandbox.clip_with_audio("copied.mkv", 4, "0", "0", &options));
+	for (before, after) in before.iter().zip(&after) {
+		assert_eq!((&before.codec, before.packets), (&after.codec, after.packets));
+		assert_eq!(before.name, after.name);
+	}
+	let languages: Vec<&str> = after.iter().map(|track| track.language.as_str()).collect();
+	assert_eq!(languages, ["ger", "deu", "fre", "jpn"]);
+}
+
+#[test]
+fn apple_reads_every_audio_track() {
+	let sandbox = Sandbox::new();
+	let options = ["-c:a:0", "aac", "-c:a:1", "ac3", "-c:a:2", "eac3", "-c:a:3", "alac"];
+	sandbox.convert(&sandbox.clip_with_audio("apple.mkv", 4, "0", "0", &options));
+	let output = Command::new("avmediainfo")
+		.arg(sandbox.work_dir.join("spatial.mov"))
+		.output()
+		.unwrap();
+	let report = String::from_utf8([output.stdout, output.stderr].concat()).unwrap();
+	assert_eq!(report.matches("Sound 'soun'").count(), 4, "{report}");
+	assert!(!report.contains("Error"), "{report}");
+}
+
+#[test]
+fn other_audio_codecs_become_aac() {
+	let sandbox = Sandbox::new();
+	let options = [
+		"-c:a:0", "libopus", "-c:a:1", "flac", "-c:a:2", "pcm_s16le", "-c:a:3", "aac",
+		"-metadata:s:a:0", "language=eng", "-metadata:s:a:0", "title=Opus",
+	];
+	let (_, after) = sandbox.convert(&sandbox.clip_with_audio("converted.mkv", 4, "0", "0", &options));
+	assert!(after.iter().all(|track| track.codec == "aac"));
+	assert_eq!((after[0].language.as_str(), after[0].name.as_deref()), ("eng", Some("Opus")));
+}
+
+#[test]
+fn audio_that_starts_after_or_before_the_video_keeps_its_offset() {
+	for (name, video_delay, audio_delay, offset) in
+		[("late.mp4", "0", "0.5", 0.5), ("early.mkv", "0.5", "0", -0.5), ("late.mkv", "0", "0.25", 0.25)]
+	{
+		let sandbox = Sandbox::new();
+		let clip = sandbox.clip_with_audio(name, 1, video_delay, audio_delay, &["-c:a", "aac"]);
+		let (_, after) = sandbox.convert(&clip);
+		assert!((after[0].offset - offset).abs() < 0.05, "{name}: {}", after[0].offset);
+	}
+}
+
+#[test]
+fn a_late_video_reports_the_duration_of_its_frames() {
+	let sandbox = Sandbox::new();
+	let result = sandbox.run(&sandbox.job(&sandbox.clip_with_audio("early.mp4", 1, "0.5", "0", &[])));
+	assert_eq!(result["duration"], "1/1", "{result}");
+}
+
+#[test]
+fn a_lost_or_shifted_audio_track_is_not_published() {
+	let sandbox = Sandbox::new();
+	let job = sandbox.job(&sandbox.clip_with_audio("two.mp4", 2, "0", "0", &[]));
+	let real = Command::new("which").arg("ffmpeg").output().unwrap().stdout;
+	let real = String::from_utf8(real).unwrap();
+	for (change, reason) in [
+		(r#"[ "$previous" = -itsoffset ] && argument=0.1"#, "unexpected_audio_timeline"),
+		(r#"[ "$argument" = 1:2 ] && set -- "$@" 1:2 -map && argument=-1:2"#, "audio_missing"),
+	] {
+		let script = format!(
+			"case \"$*\" in *map_chapters*)\n\
+			count=$#; previous=\n\
+			while [ $count -gt 0 ]; do argument=$1; shift; count=$((count-1)); {change}; set -- \"$@\" \"$argument\"; previous=$argument; done ;;\n\
+			esac\n\
+			exec '{}' \"$@\"",
+			real.trim()
+		);
+		let path = sandbox.fake_tool("ffmpeg", &script);
+		let output = sandbox.command(&job.to_string()).env("PATH", path).output().unwrap();
+		let result = result_of(&output);
+		assert_eq!(result["reason"], reason, "{result}");
+		assert!(names_in(&sandbox.work_dir).is_empty(), "{reason}");
+	}
 }
