@@ -19,7 +19,7 @@ cargo build --release
 cargo test
 ```
 
-CI runs the release build and tests on `macos-latest` because the default build links the Swift bridge and Apple frameworks. The unit tests do not need downloaded model weights. A green CI run does not verify conversion quality or playback on a Vision Pro.
+Run `cargo build --release` and `cargo test` on macOS before opening a pull request, because the default build links the Swift bridge and Apple frameworks. The unit tests do not need downloaded model weights. Passing tests do not verify conversion quality or playback on a Vision Pro.
 
 ## Pull requests
 
