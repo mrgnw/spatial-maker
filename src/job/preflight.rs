@@ -257,7 +257,7 @@ fn packet_end(
 		Command::new("ffprobe")
 			.args(["-v", "error", "-select_streams", &stream.to_string()])
 			.args(interval)
-			.args(["-show_entries", "packet=pts_time,duration_time", "-of", "csv=p=0"])
+			.args(["-show_entries", "packet=pts_time,dts_time,duration_time", "-of", "csv=p=0"])
 			.arg(&job.source),
 		progress,
 		latest_end,
@@ -270,10 +270,11 @@ fn latest_end(pipe: ChildStdout, advanced: &AtomicU64) -> io::Result<Option<f64>
 	for line in BufReader::new(pipe).lines() {
 		let line = line?;
 		advanced.fetch_add(1, Ordering::SeqCst);
-		let mut fields = line.split(',').map(str::parse::<f64>);
-		if let Some(Ok(time)) = fields.next() {
-			let end = time + fields.next().and_then(Result::ok).unwrap_or(0.0);
-			latest = Some(latest.map_or(end, |latest| latest.max(end)));
+		let mut fields = line.split(',').map(|field| field.parse::<f64>().ok());
+		let [shown, decoded, duration] = [(); 3].map(|()| fields.next().flatten());
+		if let Some(time) = shown.or(decoded) {
+			let end = time + duration.unwrap_or(0.0);
+			latest = Some(latest.map_or(end, |latest: f64| latest.max(end)));
 		}
 	}
 	Ok(latest)
