@@ -2,7 +2,6 @@
 
 Convert ordinary photos and videos into spatial HEIC photos and MV-HEVC video for Apple Vision Pro, locally on your Mac.
 
-[![CI](https://img.shields.io/github/actions/workflow/status/mrgnw/spatial-maker/ci.yml?branch=main&style=flat&label=CI)](https://github.com/mrgnw/spatial-maker/actions/workflows/ci.yml)
 [![MIT license](https://img.shields.io/github/license/mrgnw/spatial-maker?style=flat)](LICENSE)
 [![Latest release](https://img.shields.io/github/v/release/mrgnw/spatial-maker?style=flat)](https://github.com/mrgnw/spatial-maker/releases/latest)
 [![Last commit](https://img.shields.io/github/last-commit/mrgnw/spatial-maker?style=flat)](https://github.com/mrgnw/spatial-maker/commits/main)
