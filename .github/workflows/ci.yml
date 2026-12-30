@@ -6,9 +6,17 @@ on:
 jobs:
   test:
     runs-on: macos-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: Swatinem/rust-cache@v2
       - run: brew install ffmpeg
       - run: cargo build --release
-      - run: cargo test
+      - run: cargo test --no-run
+      - run: cargo test --lib
+      - run: cargo test --bins
+      - run: cargo test --test job
+      - run: cargo test --test spatial_video_writer
+      - run: cargo test --test stereo_unpack
+      - run: cargo test --test verify
+      - run: cargo test --doc
