@@ -847,7 +847,7 @@ mod tests {
 		signal("-STOP", &group);
 		std::thread::sleep(Duration::from_secs(4));
 		signal("-CONT", &group);
-		std::thread::sleep(Duration::from_millis(2300));
+		std::thread::sleep(Duration::from_millis(2500));
 		std::fs::write(resume, []).unwrap();
 
 		let output = child.wait_with_output().unwrap();
