@@ -504,6 +504,15 @@ fn rounded_matroska_durations_do_not_add_up_to_a_shorter_video() {
 }
 
 #[test]
+fn avi_packets_without_presentation_times_still_give_a_duration() {
+	let sandbox = Sandbox::new();
+	let clip = sandbox.clip("clip.avi", STEREO_SBS, &["-pix_fmt", "yuv420p", "-c:v", "libx264"]);
+	let result = sandbox.run(&sandbox.job(&clip));
+	assert_eq!(result["frames"], 24, "{result}");
+	assert_eq!(result["duration"], "1/1", "{result}");
+}
+
+#[test]
 fn sources_with_tracks_that_would_be_lost_are_refused() {
 	let sandbox = Sandbox::new();
 	let subtitles = sandbox.path.join("lines.srt");
