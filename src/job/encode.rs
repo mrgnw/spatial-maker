@@ -162,7 +162,7 @@ async fn encode(
 	audio_start: Option<f64>,
 	shared: &Shared,
 ) -> Result<Encoded, Failure> {
-	let mut decoder = YuvDecoder::open(&job.source, Duration::MAX).await?;
+	let mut decoder = YuvDecoder::open_for_job(&job.source, Duration::MAX).await?;
 	decoder.count_steps(Arc::clone(&shared.decoder_steps));
 	let splitter = EyeSplitter::new(
 		decoder.format(),
@@ -204,10 +204,13 @@ async fn encode(
 
 	let mut first = None;
 	let mut frames = 0;
-	while let Some(frame) = decoder.next_frame().await? {
-		let [left, right] = splitter.split(&frame.data);
-		writer.append_raw(&left, &right, frame.time).map_err(encode_failed)?;
-		let seconds = frame.time.seconds();
+	let mut packed = Vec::new();
+	let mut eyes = [Vec::new(), Vec::new()];
+	while let Some(time) = decoder.next_frame_into(&mut packed).await? {
+		splitter.split_into(&packed, &mut eyes);
+		let [left, right] = &eyes;
+		writer.append_raw(left, right, time).map_err(encode_failed)?;
+		let seconds = time.seconds();
 		let encoded = seconds - *first.get_or_insert(seconds);
 		frames += 1;
 		shared.encoded_ms.store((encoded * 1000.0) as u64, Ordering::SeqCst);

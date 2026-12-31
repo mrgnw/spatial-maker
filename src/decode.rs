@@ -163,18 +163,31 @@ pub struct YuvDecoder {
 
 impl YuvDecoder {
 	pub async fn open(input: &Path, stall: Duration) -> Result<Self, DecodeError> {
+		Self::open_with_pipeline(input, stall, false).await
+	}
+
+	pub(crate) async fn open_for_job(input: &Path, stall: Duration) -> Result<Self, DecodeError> {
+		Self::open_with_pipeline(input, stall, true).await
+	}
+
+	async fn open_with_pipeline(input: &Path, stall: Duration, job_pipeline: bool) -> Result<Self, DecodeError> {
 		let stall = Stall::new(stall);
 		let source = probe(input, &stall).await?;
 		let Source { width, height, format, .. } = source;
 
 		let mut command = Command::new("ffmpeg");
-		command
-			.args(["-v", "error", "-nostats", "-xerror", "-copyts", "-i"])
-			.arg(input)
+		command.args(["-v", "error", "-nostats", "-xerror", "-copyts"]);
+		if job_pipeline {
+			command.args(["-hwaccel", "auto"]);
+		}
+		command.arg("-i").arg(input)
 			.args(["-map", "0:V:0", "-vf", &format!("scale={width}:{height}")])
 			.args(["-fps_mode", "passthrough", "-enc_time_base:v", "filter"])
-			.args(["-stats_enc_pre:v", "pipe:2", "-stats_enc_pre_fmt:v", "pts {pts} {tb}"])
-			.args(["-pix_fmt", format.pix_fmt(), "-f", "rawvideo", "pipe:1"]);
+			.args(["-stats_enc_pre:v", "pipe:2", "-stats_enc_pre_fmt:v", "pts {pts} {tb}"]);
+		if job_pipeline {
+			command.args(["-threads:v", "1"]);
+		}
+		command.args(["-pix_fmt", format.pix_fmt(), "-f", "rawvideo", "pipe:1"]);
 		Self::spawn(command, input, source, stall)
 	}
 
@@ -234,14 +247,19 @@ impl YuvDecoder {
 	}
 
 	pub async fn next_frame(&mut self) -> Result<Option<YuvFrame>, DecodeError> {
+		let mut data = Vec::new();
+		Ok(self.next_frame_into(&mut data).await?.map(|time| YuvFrame { time, data }))
+	}
+
+	pub(crate) async fn next_frame_into(&mut self, data: &mut Vec<u8>) -> Result<Option<FrameTime>, DecodeError> {
 		assert!(!self.ended, "next_frame called after the stream ended or failed");
 		self.ended = true;
 
 		let size = self.format.frame_bytes(self.width, self.height);
-		let mut data = vec![0; size];
+		data.resize(size, 0);
 		let (stdout, times) = (&mut self.stdout, &mut self.times);
 		let frame = async {
-			let filled = read_full(stdout, &mut data).await?;
+			let filled = read_full(stdout, data).await?;
 			let time = if filled == size { times.recv().await } else { None };
 			std::io::Result::Ok((filled, time))
 		};
@@ -266,7 +284,7 @@ impl YuvDecoder {
 		self.frames += 1;
 		self.delivered.push(time);
 		self.ended = false;
-		Ok(Some(YuvFrame { time, data }))
+		Ok(Some(time))
 	}
 
 	async fn finish(&mut self) -> Result<(), DecodeError> {
@@ -634,6 +652,29 @@ mod tests {
 		let sample = |bytes: &[u8]| u16::from_le_bytes([bytes[0], bytes[1]]);
 		for (p010, source) in frames[0].data[..luma].chunks(2).zip(planar[..luma].chunks(2)) {
 			assert_eq!(sample(p010), sample(source) << 6);
+		}
+	}
+
+	#[tokio::test]
+	async fn job_pipeline_keeps_samples_and_times_with_reused_storage() {
+		let dir = tempfile::tempdir().unwrap();
+		let hevc = dir.path().join("hevc.mp4");
+		run("ffmpeg", &[
+			"-v", "error", "-f", "lavfi", "-i", "testsrc2=s=320x180:r=24:d=0.5",
+			"-pix_fmt", "yuv420p10le", "-c:v", "libx265", "-tag:v", "hvc1",
+			"-x265-params", "pools=1:log-level=error",
+		], &hevc);
+		let avc = clip(dir.path(), "avc.mp4", "yuv420p", &[]);
+		for path in [hevc, avc] {
+			let (baseline, frames) = decode(&path).await.unwrap();
+			let mut decoder = YuvDecoder::open_for_job(&path, STALL).await.unwrap();
+			let mut data = Vec::new();
+			for expected in frames {
+				assert_eq!(decoder.next_frame_into(&mut data).await.unwrap(), Some(expected.time));
+				assert!(data == expected.data, "samples changed at {} s", expected.time.seconds());
+			}
+			assert!(decoder.next_frame_into(&mut data).await.unwrap().is_none());
+			assert_eq!(decoder.timing().unwrap().durations, baseline.timing().unwrap().durations);
 		}
 	}
 
