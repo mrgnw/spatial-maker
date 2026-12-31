@@ -99,6 +99,14 @@ enum Commands {
 		file: PathBuf,
 		#[arg(long, required = true)]
 		json: bool,
+		#[arg(long, requires_all = ["packing", "eye_order", "projection"])]
+		source: Option<PathBuf>,
+		#[arg(long, requires = "source")]
+		packing: Option<job::Packing>,
+		#[arg(long, requires = "source")]
+		fullness: Option<job::Fullness>,
+		#[arg(long, requires = "source")]
+		eye_order: Option<job::EyeOrder>,
 		#[arg(long, value_parser = ["rectilinear", "half_equirect", "equirect", "fisheye"])]
 		projection: Option<String>,
 		/// Horizontal field of view in degrees
@@ -177,11 +185,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 		}
 		Some(Commands::Job { action: JobAction::Run { job } }) => std::process::exit(job::run(job)),
 		Some(Commands::Verify {
-			file,
-			projection,
-			hfov,
-			..
-		}) => std::process::exit(job::verify(file, projection.as_deref(), *hfov)),
+			file, source, packing, fullness, eye_order, projection, hfov, ..
+		}) => {
+			let source = source.as_deref().map(|path| job::SourceComparison {
+				path,
+				packing: packing.expect("clap requires packing with source"),
+				fullness: fullness.unwrap_or(job::Fullness::Full),
+				eye_order: eye_order.expect("clap requires eye order with source"),
+			});
+			std::process::exit(job::verify_with_source(file, projection.as_deref(), *hfov, source))
+		}
 		_ => convert(cli),
 	}
 }

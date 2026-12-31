@@ -22,7 +22,6 @@ pub const DISK_FULL: [&str; 2] = ["Code=-11807 ", "NSPOSIXErrorDomain Code=28 "]
 pub struct Encoded {
 	pub eye_width: u32,
 	pub eye_height: u32,
-	pub bit_depth: u64,
 	pub frames: u64,
 	pub start: f64,
 	pub length: Option<f64>,
@@ -175,9 +174,9 @@ async fn encode(
 	)
 	.map_err(encode_failed)?;
 	let (eye_width, eye_height) = splitter.eye_size();
-	let (pixel_format, bit_depth) = match decoder.format() {
-		YuvFormat::Nv12 => (PixelFormat::Nv12, 8),
-		YuvFormat::P010 => (PixelFormat::P010, 10),
+	let pixel_format = match decoder.format() {
+		YuvFormat::Nv12 => PixelFormat::Nv12,
+		YuvFormat::P010 => PixelFormat::P010,
 	};
 	let format = VideoFormat {
 		width: eye_width,
@@ -221,5 +220,5 @@ async fn encode(
 	}
 	.map_err(encode_failed)?;
 	let start = first.ok_or_else(|| Failure::new(Reason::MediaDecodeError, "no frame was decoded"))?;
-	Ok(Encoded { eye_width, eye_height, bit_depth, frames, start, length })
+	Ok(Encoded { eye_width, eye_height, frames, start, length })
 }

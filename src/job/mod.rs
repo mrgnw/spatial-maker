@@ -1,4 +1,5 @@
 mod audio;
+mod compare;
 mod encode;
 mod events;
 mod preflight;
@@ -7,6 +8,7 @@ mod scratch;
 mod spec;
 mod verify;
 
+pub use compare::SourceComparison;
 use events::{emit, Event, Failure, Phase, Progress, Reason};
 use process::Watch;
 use scratch::Scratch;
@@ -14,7 +16,7 @@ use spec::Job;
 pub use spec::{EyeOrder, Fullness, Packing};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
-pub use verify::run as verify;
+pub use verify::{run as verify, run_with_source as verify_with_source};
 
 pub const CONTRACT: u32 = 1;
 
@@ -62,15 +64,13 @@ fn attempt(job_path: &Path, watch: &mut Watch, phase: &mut Phase) -> Result<Even
 	let audio_start = audio::earliest_start(&source.audio).into_iter().chain(source.extra.start()).reduce(f64::min);
 	let encoded = encode::run(&job, source.color, source.duration, audio_start, &scratch, watch)?;
 
-	let audio = if source.audio.is_empty() && source.extra.is_empty() {
-		Vec::new()
-	} else {
+	if !source.audio.is_empty() || !source.extra.is_empty() {
 		*phase = Phase::Mux;
-		audio::mux(&job, &source.audio, &source.extra, encoded.start.min(audio_start.unwrap_or(encoded.start)), encoded.start, &scratch, watch)?
-	};
+		audio::mux(&job, &source.audio, &source.extra, encoded.start.min(audio_start.unwrap_or(encoded.start)), &scratch, watch)?;
+	}
 
 	*phase = Phase::Verify;
-	let duration = verify::check_encoded(&job, &encoded, &audio, source.extra.subtitles.len(), scratch.video(), watch)?;
+	let duration = verify::check_encoded(&job, &encoded, scratch.video(), watch)?;
 	watch.check_cancelled()?;
 	scratch.publish(&job.output)?;
 	Ok(Event::Success {

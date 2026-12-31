@@ -1,8 +1,9 @@
 use super::audio::{self, AudioSource, ExtraTracks};
+use super::compare::dimensions;
 use super::events::{Failure, Progress, Reason};
 use super::process::{collect, Watch};
 use super::scratch::rename_without_replacing;
-use super::spec::{Fullness, Job, Packing};
+use super::spec::{Job, Packing};
 use crate::spatial_video::ColorTags;
 use serde_json::Value;
 use std::cell::Cell;
@@ -163,7 +164,7 @@ fn probe(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Fai
 		));
 	}
 
-	let (Some(index), Some(mut width), Some(mut height), Some(pixel_format)) = (
+	let (Some(index), Some(width), Some(height), Some(pixel_format)) = (
 		stream["index"].as_u64(),
 		stream["width"].as_u64().filter(|width| *width > 0),
 		stream["height"].as_u64().filter(|height| *height > 0),
@@ -180,13 +181,7 @@ fn probe(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Fai
 	let color = ColorTags::from_ffprobe_stream(stream)
 		.map_err(|error| Failure::new(Reason::UnsupportedVideoProperties, error.to_string()))?;
 
-	let rotation = stream["side_data_list"]
-		.as_array()
-		.and_then(|list| list.iter().find_map(|data| data["rotation"].as_i64()))
-		.unwrap_or(0);
-	if rotation.rem_euclid(180) == 90 {
-		std::mem::swap(&mut width, &mut height);
-	}
+	let (width, height) = oriented_dimensions(stream, width, height);
 	check_eye_size(job, width, height)?;
 
 	let container = probe["format"]["format_name"].as_str().unwrap_or_default();
@@ -273,16 +268,20 @@ fn has_two_views(view_ids: &Value) -> bool {
 		.is_some_and(|(first, second)| first != second)
 }
 
+pub(super) fn oriented_dimensions(stream: &Value, width: u64, height: u64) -> (u64, u64) {
+	let rotation = stream["side_data_list"]
+		.as_array()
+		.and_then(|list| list.iter().find_map(|data| data["rotation"].as_i64()))
+		.unwrap_or(0);
+	if rotation.rem_euclid(180) == 90 { (height, width) } else { (width, height) }
+}
+
 fn check_eye_size(job: &Job, width: u64, height: u64) -> Result<(), Failure> {
 	let (packed, other) = match job.packing {
 		Packing::SideBySide => (width, height),
 		Packing::TopBottom => (height, width),
 	};
-	let (eye_width, eye_height) = match (job.fullness, job.packing) {
-		(Fullness::Half, _) => (width, height),
-		(Fullness::Full, Packing::SideBySide) => (width / 2, height),
-		(Fullness::Full, Packing::TopBottom) => (width, height / 2),
-	};
+	let (eye_width, eye_height) = dimensions(width, height, job.packing, job.fullness);
 	if packed % 4 != 0 || other % 2 != 0 || eye_width > EYE_LIMIT || eye_height > EYE_LIMIT {
 		let detail = format!("frame {width}x{height}, eye {eye_width}x{eye_height}");
 		return Err(Failure::new(Reason::UnsupportedEyeDimensions, detail));
