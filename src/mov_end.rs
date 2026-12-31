@@ -35,8 +35,16 @@ pub(crate) struct AudioEdit<'a> {
 	pub name: Option<&'a str>,
 }
 
-pub(crate) fn add_audio_tracks(video: &Path, audio: &Path, edits: &[AudioEdit]) -> io::Result<()> {
-	let mut source = fs::File::open(audio)?;
+pub(crate) fn add_tracks(
+	video: &Path,
+	ancillary: &Path,
+	edits: &[AudioEdit],
+	subtitles: usize,
+	carrier: bool,
+	chapter_delay: Option<f64>,
+	metadata: bool,
+) -> io::Result<()> {
+	let mut source = fs::File::open(ancillary)?;
 	let (from, mut source_moov) = (top_box(&mut source, b"mdat")?, Vec::new());
 	let found = top_box(&mut source, b"moov")?;
 	read_range(&mut source, &found.all, &mut source_moov)?;
@@ -56,11 +64,14 @@ pub(crate) fn add_audio_tracks(video: &Path, audio: &Path, edits: &[AudioEdit]) 
 	file.write_all(&(length + 16).to_be_bytes())?;
 	source.seek(SeekFrom::Start(from.payload.start))?;
 	if io::copy(&mut (&mut source).take(length), &mut file)? != length {
-		return Err(invalid("the audio data ended early"));
+		return Err(invalid("the ancillary media ended early"));
 	}
 
 	let moved = (old.start + 16).wrapping_sub(from.payload.start);
-	move_tracks(&mut moov, &source_moov, moved, edits)?;
+	move_tracks(&mut moov, &source_moov, moved, edits, subtitles, carrier, chapter_delay)?;
+	if metadata {
+		move_metadata(&mut moov, &source_moov)?;
+	}
 	file.write_all(&moov)?;
 	file.sync_all()
 }
@@ -105,7 +116,15 @@ fn read_range(file: &mut fs::File, range: &Range<u64>, into: &mut Vec<u8>) -> io
 	file.read_exact(into)
 }
 
-fn move_tracks(moov: &mut Vec<u8>, source: &[u8], moved: u64, edits: &[AudioEdit]) -> io::Result<()> {
+fn move_tracks(
+	moov: &mut Vec<u8>,
+	source: &[u8],
+	moved: u64,
+	edits: &[AudioEdit],
+	subtitles: usize,
+	carrier: bool,
+	chapter_delay: Option<f64>,
+) -> io::Result<()> {
 	let mvhd = child(moov, &(0..moov.len()), b"mvhd")?;
 	let source_mvhd = child(source, &(0..source.len()), b"mvhd")?;
 	for (data, header) in [(&moov[..], &mvhd), (source, &source_mvhd)] {
@@ -114,10 +133,14 @@ fn move_tracks(moov: &mut Vec<u8>, source: &[u8], moved: u64, edits: &[AudioEdit
 		}
 	}
 	let next_id = mvhd.end - 4;
-	let audio = children(source, &(0..source.len()))
-		.into_iter()
-		.filter(|(name, trak)| name == b"trak" && handler(source, trak).is_ok_and(|kind| &kind == b"soun"));
-	for (index, (_, range)) in audio.enumerate() {
+	let tracks = children(source, &(0..source.len())).into_iter()
+		.filter(|(name, _)| name == b"trak").skip(usize::from(carrier)).collect::<Vec<_>>();
+	let chapter_index = edits.len() + subtitles;
+	if chapter_delay.is_some() && tracks.len() != chapter_index + 1 {
+		return Err(invalid("unexpected ancillary track count"));
+	}
+	let mut chapter_id = None;
+	for (index, (_, range)) in tracks.into_iter().enumerate() {
 		let mut trak = source[range].to_vec();
 		let id = read_u32(moov, next_id);
 		let tkhd = child(&trak, &(0..trak.len()), b"tkhd")?;
@@ -132,6 +155,13 @@ fn move_tracks(moov: &mut Vec<u8>, source: &[u8], moved: u64, edits: &[AudioEdit
 				add_name(&mut trak, name)?;
 			}
 		}
+		if let Some(delay) = chapter_delay.filter(|_| index == chapter_index) {
+			delay_track(&mut trak, (delay * f64::from(TIMESCALE)).round() as u32)?;
+			chapter_id = Some(id);
+		}
+		if let Some(tref) = find(&trak, &(0..trak.len()), b"tref") {
+			splice(&mut trak, &[0], tref, &[])?;
+		}
 		let duration = Field::new(&trak, &child(&trak, &(0..trak.len()), b"tkhd")?, 28, 36).get(&trak);
 		let longest = Field::new(moov, &mvhd, 24, 32);
 		let longest_duration = longest.get(moov).max(duration);
@@ -140,7 +170,30 @@ fn move_tracks(moov: &mut Vec<u8>, source: &[u8], moved: u64, edits: &[AudioEdit
 		let size = read_u32(moov, 0) as usize + trak.len();
 		write_u32(moov, 0, u32::try_from(size).map_err(|_| invalid("the movie header is too large"))?);
 	}
+	if let Some(id) = chapter_id {
+		let track = children(moov, &(0..moov.len())).into_iter()
+			.find(|(name, range)| name == b"trak" && handler(moov, range).is_ok_and(|kind| &kind == b"vide"))
+			.map(|(_, range)| range).ok_or_else(|| invalid("no video track"))?;
+		let reference = [12u32.to_be_bytes(), *b"chap", id.to_be_bytes()].concat();
+		if let Some(tref) = find(moov, &track, b"tref") {
+			splice(moov, &[0, track.start, tref.start], tref.end..tref.end, &reference)?;
+		} else {
+			let tref = [20u32.to_be_bytes().as_slice(), b"tref", &reference].concat();
+			splice(moov, &[0, track.start], track.end..track.end, &tref)?;
+		}
+	}
 	Ok(())
+}
+
+fn move_metadata(moov: &mut Vec<u8>, source: &[u8]) -> io::Result<()> {
+	let Some(udta) = find(source, &(0..source.len()), b"udta") else { return Ok(()) };
+	let root = 0..moov.len();
+	if let Some(target) = find(moov, &root, b"udta") {
+		let at = target.end;
+		splice(moov, &[0, target.start], at..at, &source[udta.start + 8..udta.end])
+	} else {
+		splice(moov, &[0], root.end..root.end, &source[udta])
+	}
 }
 
 fn splice(data: &mut Vec<u8>, parents: &[usize], old: Range<usize>, new: &[u8]) -> io::Result<()> {

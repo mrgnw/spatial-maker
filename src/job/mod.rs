@@ -59,18 +59,18 @@ fn attempt(job_path: &Path, watch: &mut Watch, phase: &mut Phase) -> Result<Even
 
 	*phase = Phase::Encode;
 	let scratch = Scratch::new(&job.work_dir);
-	let audio_start = audio::earliest_start(&source.audio);
+	let audio_start = audio::earliest_start(&source.audio).into_iter().chain(source.extra.start()).reduce(f64::min);
 	let encoded = encode::run(&job, source.color, source.duration, audio_start, &scratch, watch)?;
 
-	let audio = if source.audio.is_empty() {
+	let audio = if source.audio.is_empty() && source.extra.is_empty() {
 		Vec::new()
 	} else {
 		*phase = Phase::Mux;
-		audio::mux(&job, &source.audio, encoded.start, &scratch, watch)?
+		audio::mux(&job, &source.audio, &source.extra, encoded.start.min(audio_start.unwrap_or(encoded.start)), encoded.start, &scratch, watch)?
 	};
 
 	*phase = Phase::Verify;
-	let duration = verify::check_encoded(&job, &encoded, &audio, scratch.video(), watch)?;
+	let duration = verify::check_encoded(&job, &encoded, &audio, source.extra.subtitles.len(), scratch.video(), watch)?;
 	watch.check_cancelled()?;
 	scratch.publish(&job.output)?;
 	Ok(Event::Success {

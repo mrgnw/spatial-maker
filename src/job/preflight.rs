@@ -1,9 +1,8 @@
-use super::audio::{self, AudioSource};
+use super::audio::{self, AudioSource, ExtraTracks};
 use super::events::{Failure, Progress, Reason};
 use super::process::{collect, Watch};
 use super::scratch::rename_without_replacing;
 use super::spec::{Fullness, Job, Packing};
-use super::verify::TEXT_SUBTITLES;
 use crate::spatial_video::ColorTags;
 use serde_json::Value;
 use std::cell::Cell;
@@ -35,7 +34,7 @@ pub struct Video {
 	pub duration: f64,
 	pub color: ColorTags,
 	pub audio: Vec<AudioSource>,
-	uncopied: Vec<String>,
+	pub extra: ExtraTracks,
 }
 
 pub fn check(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Failure> {
@@ -44,30 +43,7 @@ pub fn check(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video,
 	let video = probe(job, watch, progress)?;
 	progress.advance(25.0);
 	check_stereo(job, &video, watch, progress)?;
-	if !video.uncopied.is_empty() {
-		return Err(Failure::new(
-			Reason::UnsupportedMode,
-			format!("this build cannot copy {} yet", video.uncopied.join(", ")),
-		));
-	}
 	Ok(video)
-}
-
-fn uncopied(probe: &Value) -> Vec<String> {
-	let count = |list: &str, wanted: fn(&Value) -> bool| {
-		probe[list].as_array().map_or(0, |items| items.iter().filter(|item| wanted(item)).count())
-	};
-	let is_text = |stream: &Value| {
-		stream["codec_name"].as_str().is_some_and(|codec| TEXT_SUBTITLES.contains(&codec))
-	};
-	[
-		("text subtitle track", count("streams", is_text)),
-		("chapter", count("chapters", |_| true)),
-	]
-	.into_iter()
-	.filter(|(_, found)| *found > 0)
-	.map(|(kind, found)| format!("{found} {kind}{}", if found == 1 { "" } else { "s" }))
-	.collect()
 }
 
 fn check_paths(job: &Job) -> Result<(), Failure> {
@@ -226,7 +202,7 @@ fn probe(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Fai
 		duration,
 		color,
 		audio: audio::sources(&probe),
-		uncopied: uncopied(&probe),
+		extra: ExtraTracks::from_probe(&probe),
 	})
 }
 
