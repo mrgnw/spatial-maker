@@ -41,6 +41,7 @@ pub enum Reason {
 	OutputSizeExceeded,
 	SourceUnavailable,
 	Stalled,
+	SubtitleMissing,
 	ToolUnavailable,
 	UnexpectedAudioTimeline,
 	UnexpectedDecodedFrameCount,

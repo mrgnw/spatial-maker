@@ -1,4 +1,4 @@
-use super::audio::AudioTrack;
+use super::audio::{is_text_subtitle, AudioTrack};
 use super::encode::Encoded;
 use super::events::{emit, Failure, Phase, Progress, Reason};
 use super::preflight::{bit_depth, ffprobe, video_stream};
@@ -14,7 +14,6 @@ use std::path::Path;
 
 // ponytail: verify has no job file to carry stall_seconds; make it an option if a probe ever needs longer
 const STALL_SECONDS: u64 = 600;
-pub(super) const TEXT_SUBTITLES: [&str; 3] = ["mov_text", "subrip", "text"];
 
 #[derive(Serialize)]
 struct Report {
@@ -77,6 +76,7 @@ impl Check {
 }
 
 struct Contents {
+	video_start: Option<f64>,
 	container: Option<String>,
 	codec: Option<String>,
 	codec_tag: Option<String>,
@@ -108,6 +108,7 @@ pub(super) fn check_encoded(
 	job: &Job,
 	encoded: &Encoded,
 	audio: &[AudioTrack],
+	subtitles: usize,
 	file: &Path,
 	watch: &Watch,
 ) -> Result<String, Failure> {
@@ -128,12 +129,15 @@ pub(super) fn check_encoded(
 			format!("{:?} frames, source {}", video.frames, encoded.frames)
 		}),
 		check_projection(video, job.projection.name(), job.hfov),
+		Check::new(Reason::SubtitleMissing, contents.subtitles == subtitles, || {
+			format!("{} text subtitle tracks, source {subtitles}", contents.subtitles)
+		}),
 	];
 	if let Some(failed) = checks.into_iter().chain(check_audio(&contents.audio, audio)).find(|check| !check.ok) {
 		return Err(Failure::new(failed.reason, failed.detail.unwrap_or_default()));
 	}
 	// ffprobe counts the reorder delay into the duration of a video that starts late
-	let late_length = encoded.length.filter(|_| audio.iter().any(|track| track.offset_ms < 0.0));
+	let late_length = encoded.length.filter(|_| contents.video_start.is_some_and(|start| start > 0.0));
 	let duration = late_length
 		.map(|seconds| reduced((seconds * f64::from(TIMESCALE)).round() as u64, TIMESCALE.into()))
 		.or(contents.video.duration)
@@ -275,18 +279,13 @@ fn probe(file: &Path, watch: &Watch, progress: &mut Progress) -> Result<Contents
 	let streams = probe["streams"].as_array().expect("video_stream found a list");
 	let of_type = |kind: &'static str| streams.iter().filter(move |stream| stream["codec_type"] == kind);
 	Ok(Contents {
+		video_start: start_seconds(stream),
 		container: text(&probe["format"]["tags"]["major_brand"]).map(|brands| file_brand(&brands)),
 		codec: text(&stream["codec_name"]),
 		codec_tag: text(&stream["codec_tag_string"]),
 		video: video(&probe, stream),
 		audio: of_type("audio").map(|audio| audio_track(audio, stream)).collect(),
-		subtitles: of_type("subtitle")
-			.filter(|track| {
-				track["codec_name"]
-					.as_str()
-					.is_some_and(|codec| TEXT_SUBTITLES.contains(&codec))
-			})
-			.count(),
+		subtitles: streams.iter().filter(|track| is_text_subtitle(track)).count(),
 	})
 }
 

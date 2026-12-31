@@ -509,22 +509,62 @@ fn avi_packets_without_presentation_times_still_give_a_duration() {
 }
 
 #[test]
-fn sources_with_tracks_that_would_be_lost_are_refused() {
-	let sandbox = Sandbox::new();
-	let subtitles = sandbox.path.join("lines.srt");
-	fs::write(&subtitles, "1\n00:00:00,000 --> 00:00:00,500\nline\n").unwrap();
-	let chapters = sandbox.path.join("chapters.txt");
-	fs::write(&chapters, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1\nSTART=0\nEND=1\ntitle=one\n").unwrap();
-	let (subtitles, chapters) = (subtitles.to_str().unwrap(), chapters.to_str().unwrap());
-	let cases: [(&str, &[&str], &str); 2] = [
-		("subtitles.mkv", &["-i", subtitles, "-c:s", "srt"], "1 text subtitle track "),
-		("chapters.mp4", &["-i", chapters, "-map_chapters", "1"], "1 chapter "),
-	];
-	for (name, input, detail) in cases {
-		let clip = sandbox.clip(name, STEREO_SBS, &[input, &["-pix_fmt", "yuv420p"]].concat());
-		assert_fails(&sandbox.run(&sandbox.job(&clip)), "unsupported_mode", detail);
-		assert!(names_in(&sandbox.work_dir).is_empty());
+fn text_subtitles_and_chapters_are_preserved() {
+	for (name, codec, with_audio) in [("subs.mkv", "srt", true), ("subs.mp4", "mov_text", false)] {
+		let sandbox = Sandbox::new();
+		let subtitles = sandbox.path.join("lines.srt");
+		fs::write(&subtitles, "1\n00:00:00,250 --> 00:00:00,625\nline\n").unwrap();
+		let chapters = sandbox.path.join("chapters.txt");
+		fs::write(&chapters, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=0\nEND=500\ntitle=one\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=500\nEND=1000\ntitle=two\n").unwrap();
+		let mut inputs = vec!["-i", subtitles.to_str().unwrap(), "-i", chapters.to_str().unwrap()];
+		if with_audio {
+			inputs.extend(["-f", "lavfi", "-i", "sine=d=1"]);
+		}
+		inputs.extend(["-map", "0:v", "-map", "1:s", "-c:s", codec, "-map_chapters", "2", "-metadata", "title=Example", "-pix_fmt", "yuv420p"]);
+		if with_audio {
+			inputs.extend(["-map", "1:s", "-c:s:1", "ass", "-map", "3:a", "-c:a", "aac"]);
+		}
+		let clip = sandbox.clip(name, STEREO_SBS, &inputs);
+		let result = sandbox.run(&sandbox.job(&clip));
+		assert_eq!(result["ok"], true, "{result}");
+		let file = sandbox.work_dir.join("spatial.mov");
+		let probe = Command::new("ffprobe").args(["-v", "error", "-show_streams", "-show_chapters", "-show_format", "-of", "json"]).arg(&file).test_output().unwrap();
+		let probe: Value = serde_json::from_slice(&probe.stdout).unwrap();
+		let streams = probe["streams"].as_array().unwrap();
+		assert_eq!(streams.iter().filter(|stream| stream["codec_type"] == "audio").count(), usize::from(with_audio));
+		let tracks: Vec<_> = streams.iter().filter(|stream| stream["codec_type"] == "subtitle").collect();
+		assert_eq!(tracks.len(), 1);
+		assert_eq!(tracks[0]["codec_name"], "mov_text");
+		assert_eq!(probe["format"]["tags"]["title"], "Example");
+		let chapters = probe["chapters"].as_array().unwrap();
+		assert_eq!(chapters.len(), 2, "{chapters:?}");
+		assert_eq!(chapters[0]["tags"]["title"], "one");
+		assert_eq!(chapters[1]["tags"]["title"], "two");
+		assert_eq!(chapters[1]["start_time"], "0.500000");
+		let decoded = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(file)
+			.args(["-map", "0:s:0", "-f", "srt", "pipe:1"]).test_output().unwrap();
+		assert!(decoded.status.success());
+		assert!(String::from_utf8(decoded.stdout).unwrap().contains("00:00:00,250 --> 00:00:00,625\nline"));
 	}
+}
+
+#[test]
+fn chapter_only_source_does_not_gain_audio() {
+	let sandbox = Sandbox::new();
+	let chapters = sandbox.path.join("chapters.txt");
+	fs::write(&chapters, ";FFMETADATA1\n[CHAPTER]\nTIMEBASE=1/1000\nSTART=250\nEND=750\ntitle=one\n").unwrap();
+	let clip = sandbox.clip("chapters.mkv", STEREO_SBS, &[
+		"-i", chapters.to_str().unwrap(), "-map", "0:v", "-map_chapters", "1", "-pix_fmt", "yuv420p",
+	]);
+	let result = sandbox.run(&sandbox.job(&clip));
+	assert_eq!(result["ok"], true, "{result}");
+	let probe = Command::new("ffprobe").args(["-v", "error", "-show_chapters", "-show_entries", "stream=codec_type", "-of", "json"])
+		.arg(sandbox.work_dir.join("spatial.mov")).test_output().unwrap();
+	let probe: Value = serde_json::from_slice(&probe.stdout).unwrap();
+	assert_eq!(probe["chapters"][0]["tags"]["title"], "one");
+	assert_eq!(probe["chapters"][0]["start_time"], "0.250000");
+	assert_eq!(probe["chapters"][0]["end_time"], "0.750000");
+	assert!(probe["streams"].as_array().unwrap().iter().all(|stream| stream["codec_type"] != "audio"));
 }
 
 #[test]
