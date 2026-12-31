@@ -45,27 +45,47 @@ impl EyeSplitter {
 	}
 
 	pub fn split(&self, frame: &[u8]) -> [Vec<u8>; 2] {
+		let mut eyes = [Vec::new(), Vec::new()];
+		self.split_into(frame, &mut eyes);
+		eyes
+	}
+
+	pub(crate) fn split_into(&self, frame: &[u8], eyes: &mut [Vec<u8>; 2]) {
 		assert_eq!(frame.len(), self.format.frame_bytes(self.width, self.height));
 		let halves = match self.eye_order {
 			EyeOrder::LeftFirst => [0, 1],
 			EyeOrder::RightFirst => [1, 0],
 		};
-		halves.map(|half| self.eye(frame, half))
-	}
-
-	fn eye(&self, frame: &[u8], half: usize) -> Vec<u8> {
 		let (width, height) = self.eye_size();
 		let bytes = self.format.frame_bytes(width, height);
 		let (luma, chroma) = frame.split_at(self.row_bytes() * self.height as usize);
-		let mut eye = Vec::with_capacity(bytes);
-		self.plane(luma, 1, half, &mut eye);
-		self.plane(chroma, 2, half, &mut eye);
-		assert_eq!(eye.len(), bytes);
-		eye
+		for (half, eye) in halves.into_iter().zip(eyes) {
+			eye.clear();
+			eye.reserve(bytes);
+			self.plane(luma, 1, half, eye);
+			self.plane(chroma, 2, half, eye);
+			assert_eq!(eye.len(), bytes);
+		}
 	}
 
 	fn plane(&self, plane: &[u8], channels: usize, half: usize, eye: &mut Vec<u8>) {
 		let row = self.row_bytes();
+		if matches!(self.fullness, Fullness::Full) {
+			match self.packing {
+				Packing::SideBySide => {
+					let start = half * row / 2;
+					for line in plane.chunks_exact(row) {
+						eye.extend_from_slice(&line[start..start + row / 2]);
+					}
+				}
+				Packing::TopBottom => {
+					let size = plane.len() / 2;
+					eye.extend_from_slice(&plane[half * size..(half + 1) * size]);
+				}
+			}
+			return;
+		}
+
 		let lines: Vec<&[u8]> = match self.packing {
 			Packing::SideBySide => {
 				plane.chunks_exact(row).map(|line| &line[half * row / 2..][..row / 2]).collect()
@@ -75,10 +95,6 @@ impl EyeSplitter {
 				plane.chunks_exact(row).skip(half * count).take(count).collect()
 			}
 		};
-		if matches!(self.fullness, Fullness::Full) {
-			lines.iter().for_each(|line| eye.extend_from_slice(line));
-			return;
-		}
 
 		let start = eye.len();
 		eye.resize(start + plane.len(), 0);
@@ -158,6 +174,20 @@ mod tests {
 		let top = splitter(4, 4, Packing::TopBottom, Fullness::Full).split(&frame);
 		assert_eq!(top[0], [0, 1, 2, 3, 4, 5, 6, 7, 16, 17, 18, 19]);
 		assert_eq!(top[1], [8, 9, 10, 11, 12, 13, 14, 15, 20, 21, 22, 23]);
+	}
+
+	#[test]
+	fn reusing_eye_storage_replaces_every_sample() {
+		for packing in [Packing::SideBySide, Packing::TopBottom] {
+			for fullness in [Fullness::Full, Fullness::Half] {
+				let splitter = splitter(8, 4, packing, fullness);
+				let mut eyes = splitter.split(&[20; 48]);
+				let addresses = [eyes[0].as_ptr(), eyes[1].as_ptr()];
+				splitter.split_into(&[150; 48], &mut eyes);
+				assert_eq!([eyes[0].as_ptr(), eyes[1].as_ptr()], addresses);
+				assert!(eyes.iter().flatten().all(|&sample| sample == 150));
+			}
+		}
 	}
 
 	#[test]
