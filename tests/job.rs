@@ -651,19 +651,79 @@ fn a_cancelled_encode_leaves_nothing_behind() {
 	assert!(names_in(&sandbox.work_dir).is_empty());
 }
 
+fn wait_for_pause_test(mut ready: impl FnMut() -> bool) {
+	let deadline = Instant::now() + Duration::from_secs(5);
+	while !ready() {
+		assert!(Instant::now() < deadline, "pause test process did not reach the expected state");
+		sleep(Duration::from_millis(20));
+	}
+}
+
+fn process_field(pid: libc::pid_t, field: &str) -> String {
+	let output = Command::new("ps")
+		.args(["-p", &pid.to_string(), "-o", field])
+		.output().unwrap();
+	assert!(output.status.success(), "cannot inspect process {pid}");
+	String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
 #[test]
-fn a_paused_encode_finishes() {
+fn pausing_the_job_stops_its_grandchild_and_resumes_verification() {
 	let sandbox = Sandbox::new();
-	let mut job = sandbox.long_job();
-	job["limits"]["stall_seconds"] = json!(2);
-	let output = sandbox.run_until_encoding(&job, |group| {
-		signal("-STOP", group);
-		sleep(Duration::from_secs(4));
-		signal("-CONT", group);
-	});
-	let result = result_of(&output);
+	let marker = sandbox.path.join("pids");
+	let heartbeat = sandbox.path.join("heartbeat");
+	let release = sandbox.path.join("release");
+	let path = sandbox.fake_decoder(r#"
+		sh -c '
+			tick=0
+			while [ "$tick" -lt 100 ] && [ ! -e "$2" ]; do
+				printf . >> "$1"
+				tick=$((tick + 1))
+				sleep 0.1
+			done
+			test -e "$2"
+		' worker "$PAUSE_HEARTBEAT" "$PAUSE_RELEASE" &
+		grandchild=$!
+		printf '%s %s\n' "$$" "$grandchild" > "$PAUSE_PIDS.tmp"
+		mv "$PAUSE_PIDS.tmp" "$PAUSE_PIDS"
+		wait "$grandchild" || exit 1
+	"#);
+	let mut job = sandbox.job(&sandbox.stereo_clip());
+	job["limits"]["stall_seconds"] = json!(5);
+	let child = TestChild::spawn(sandbox.command(&job.to_string())
+		.env("PATH", path)
+		.env("PAUSE_PIDS", &marker)
+		.env("PAUSE_HEARTBEAT", &heartbeat)
+		.env("PAUSE_RELEASE", &release)).unwrap();
+	let group = child.id();
+	wait_for_pause_test(|| marker.is_file() && heartbeat.is_file());
+	let pids = fs::read_to_string(&marker).unwrap();
+	let (decoder, grandchild) = pids.trim().split_once(' ').unwrap();
+	let [decoder, grandchild] = [decoder, grandchild].map(|pid| pid.parse::<libc::pid_t>().unwrap());
+	assert_eq!(process_field(decoder, "ppid="), group.to_string());
+	assert_eq!(process_field(grandchild, "ppid="), decoder.to_string());
+	let session = unsafe { libc::getsid(0) };
+	assert!(session > 0);
+	let processes = [group as libc::pid_t, decoder, grandchild];
+	for pid in processes {
+		assert_eq!(unsafe { libc::getpgid(pid) }, group as libc::pid_t);
+		assert_eq!(unsafe { libc::getsid(pid) }, session);
+	}
+
+	let stopped = || processes.into_iter().all(|pid| process_field(pid, "state=").starts_with('T'));
+	signal("-STOP", group);
+	wait_for_pause_test(stopped);
+	let paused_at = fs::metadata(&heartbeat).unwrap().len();
+	sleep(Duration::from_secs(30));
+	assert!(stopped());
+	assert_eq!(fs::metadata(&heartbeat).unwrap().len(), paused_at);
+
+	signal("-CONT", group);
+	wait_for_pause_test(|| fs::metadata(&heartbeat).unwrap().len() > paused_at);
+	fs::write(release, []).unwrap();
+	let result = result_of(&child.wait_with_output().unwrap());
 	assert_eq!(result["ok"], true, "{result}");
-	assert_eq!(result["frames"], 1440);
+	assert_eq!(result["frames"], 24);
 }
 
 #[test]
