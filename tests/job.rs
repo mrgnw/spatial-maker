@@ -11,9 +11,9 @@ use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 const BINARY: &str = env!("CARGO_BIN_EXE_spatial-maker");
-const STEREO_SBS: &str = "testsrc2=s=320x180:r=24:d=1,split[a][b];[a][b]hstack";
-const HDR_SBS: &str = "testsrc2=s=320x180:r=24:d=1,split[a][b];[a][b]hstack,setparams=color_trc=smpte2084";
-const MONO_AFTER_STEREO_OPENING: &str = "testsrc2=s=640x180:r=24:d=2[m];testsrc2=s=320x180:r=24:d=2,split[a][b];[a][b]hstack[s];[m][s]overlay=enable='lt(t,0.2)'";
+const STEREO_SBS: &str = "testsrc2=s=320x180:r=24:d=1,split[a][b];[a]drawbox=y=ih*7/8:w=iw:h=ih/8:color=red:t=fill[l];[b]drawbox=y=ih*7/8:w=iw:h=ih/8:color=blue:t=fill[r];[l][r]hstack";
+const HDR_SBS: &str = "testsrc2=s=320x180:r=24:d=1,split[a][b];[a]drawbox=y=ih*7/8:w=iw:h=ih/8:color=red:t=fill[l];[b]drawbox=y=ih*7/8:w=iw:h=ih/8:color=blue:t=fill[r];[l][r]hstack,setparams=color_trc=smpte2084";
+const MONO_AFTER_STEREO_OPENING: &str = "testsrc2=s=640x180:r=24:d=2[m];testsrc2=s=320x180:r=24:d=2,split[a][b];[a]drawbox=y=ih*7/8:w=iw:h=ih/8:color=red:t=fill[l];[b]drawbox=y=ih*7/8:w=iw:h=ih/8:color=blue:t=fill[r];[l][r]hstack[s];[m][s]overlay=enable='lt(t,0.2)'";
 
 struct Sandbox {
 	_root: TempDir,
@@ -445,12 +445,21 @@ fn names_in(dir: &Path) -> Vec<String> {
 }
 
 #[test]
+fn comparison_failure_prevents_publication() {
+	let sandbox = Sandbox::new();
+	let source = sandbox.clip("repeated.mp4", "testsrc2=s=320x180:r=24:d=1,split[a][b];[a][b]hstack", &["-pix_fmt", "yuv420p"]);
+	let result = sandbox.run(&sandbox.job(&source));
+	assert_fails_in("verify", &result, "eye_assignment_unverified", "sampled eyes");
+	assert!(names_in(&sandbox.work_dir).is_empty());
+}
+
+#[test]
 fn a_stereo_clip_becomes_a_verified_spatial_video() {
 	let sandbox = Sandbox::new();
 	fs::write(sandbox.work_dir.join("client.json"), "{}").unwrap();
 	let mut job = sandbox.job(&sandbox.clip(
 		"ou.mp4",
-		"testsrc2=s=320x180:r=24:d=1,split[a][b];[a][b]vstack",
+		"testsrc2=s=320x180:r=24:d=1,split[a][b];[a]drawbox=y=ih*7/8:w=iw:h=ih/8:color=red:t=fill[l];[b]drawbox=y=ih*7/8:w=iw:h=ih/8:color=blue:t=fill[r];[l][r]vstack",
 		&["-pix_fmt", "yuv420p"],
 	));
 	job["stereo"]["packing"] = json!("top_bottom");
@@ -485,7 +494,7 @@ fn rounded_matroska_durations_do_not_add_up_to_a_shorter_video() {
     let sandbox = Sandbox::new();
     let clip = sandbox.clip(
         "rounded.mkv",
-        "testsrc2=s=320x180:r=60:d=5,split[a][b];[a][b]hstack",
+        "testsrc2=s=320x180:r=60:d=5,split[a][b];[a]drawbox=y=ih*7/8:w=iw:h=ih/8:color=red:t=fill[l];[b]drawbox=y=ih*7/8:w=iw:h=ih/8:color=blue:t=fill[r];[l][r]hstack",
         &["-pix_fmt", "yuv420p"],
     );
     let result = sandbox.run(&sandbox.job(&clip));
@@ -595,7 +604,7 @@ impl Sandbox {
 	fn long_job(&self) -> Value {
 		self.job(&self.clip(
 			"long.mp4",
-			"testsrc2=s=320x180:r=24:d=60,split[a][b];[a][b]hstack",
+			"testsrc2=s=320x180:r=24:d=60,split[a][b];[a]drawbox=y=ih*7/8:w=iw:h=ih/8:color=red:t=fill[l];[b]drawbox=y=ih*7/8:w=iw:h=ih/8:color=blue:t=fill[r];[l][r]hstack",
 			&["-pix_fmt", "yuv420p", "-preset", "ultrafast"],
 		))
 	}

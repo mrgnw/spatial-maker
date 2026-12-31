@@ -104,10 +104,9 @@ pub fn mux(
 	sources: &[AudioSource],
 	extra: &ExtraTracks,
 	origin: f64,
-	video_start: f64,
 	scratch: &Scratch,
 	watch: &Watch,
-) -> Result<Vec<AudioTrack>, Failure> {
+) -> Result<(), Failure> {
 	let mut progress = Progress::start(Phase::Mux);
 	let starts = sources
 		.iter()
@@ -117,12 +116,6 @@ pub fn mux(
 				.ok_or_else(|| mux_failed(format!("audio stream {} has no start time", source.stream)))
 		})
 		.collect::<Result<Vec<_>, _>>()?;
-	let packets = if sources.iter().any(copied) {
-		count_packets(&job.source, watch, &mut progress)?
-	} else {
-		Vec::new()
-	};
-	progress.advance(30.0);
 	let carrier = sources.is_empty() && extra.subtitles.is_empty();
 	let output = scratch.audio();
 	let mut command = extract_command(job, &starts);
@@ -166,17 +159,32 @@ pub fn mux(
 		.map_err(|error| mux_failed(error.to_string()))?;
 	check_size(job, scratch)?;
 	progress.finish();
+	Ok(())
+}
 
+pub fn expected_tracks(
+	file: &Path,
+	sources: &[AudioSource],
+	video_start: f64,
+	watch: &Watch,
+	progress: &mut Progress,
+) -> Result<Vec<AudioTrack>, Failure> {
+	let packets = if sources.iter().any(copied) {
+		count_packets(file, watch, progress)?
+	} else {
+		Vec::new()
+	};
 	sources
 		.iter()
-		.zip(&starts)
-		.map(|(source, start)| {
+		.map(|source| {
+			let start = source.start.ok_or_else(|| Failure::new(Reason::UnexpectedAudioTimeline,
+				format!("source audio stream {} has no start time", source.stream)))?;
 			let packets = if copied(source) {
 				let found = packets
 					.get(source.stream as usize)
 					.copied()
 					.filter(|found| *found > 0);
-				Some(found.ok_or_else(|| mux_failed(format!("audio stream {} is empty", source.stream)))?)
+				Some(found.ok_or_else(|| Failure::new(Reason::AudioChanged, format!("source audio stream {} is empty", source.stream)))?)
 			} else {
 				None
 			};

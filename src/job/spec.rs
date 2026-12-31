@@ -7,19 +7,21 @@ use std::path::{Path, PathBuf};
 
 const JOB_LIMIT: u64 = 65536;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
 pub enum Packing {
 	SideBySide,
 	TopBottom,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, clap::ValueEnum)]
 pub enum Fullness {
 	Full,
 	Half,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, clap::ValueEnum)]
+#[value(rename_all = "snake_case")]
 pub enum EyeOrder {
 	LeftFirst,
 	RightFirst,

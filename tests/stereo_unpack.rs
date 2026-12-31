@@ -173,7 +173,11 @@ fn run_job(source: &Path, output: &Path, packing: Packing, fullness: Fullness, e
 	let stdout = run(Command::new(BINARY).args(["job", "run"]).arg(file));
 	let stdout = String::from_utf8(stdout).unwrap();
 	let result: serde_json::Value = serde_json::from_str(stdout.lines().last().unwrap()).unwrap();
-	run(Command::new(BINARY).arg("verify").arg(output).args(["--json", "--projection", "half_equirect"]));
+	run(Command::new(BINARY).arg("verify").arg(output).arg("--source").arg(source).args([
+		"--json", "--projection", "half_equirect", "--eye-order", eye_order,
+		"--packing", job["stereo"]["packing"].as_str().unwrap(),
+		"--fullness", job["stereo"]["fullness"].as_str().unwrap(),
+	]));
 	["eye_width", "eye_height"].map(|key| result[key].as_u64().unwrap() as u32).into()
 }
 
@@ -188,8 +192,7 @@ fn job_run_keeps_frame_times_and_eyes_of_the_fixtures() {
 				scope.spawn(move || {
 					let dir = tempfile::tempdir().unwrap();
 					let root = dir.path().canonicalize().unwrap();
-					let source = root.join("video_only.mp4");
-					ffmpeg(&["-i", fixture.to_str().unwrap(), "-map", "0:V:0", "-c", "copy"], &source);
+					let source = fixture;
 					for (eye_order, expected) in [("left_first", Eyes::InOrder), ("right_first", Eyes::Swapped)] {
 						let work_dir = root.join(eye_order);
 						std::fs::create_dir(&work_dir).unwrap();

@@ -261,3 +261,83 @@ fn usage_errors_write_nothing_to_stdout() {
 		assert!(output.stdout.is_empty());
 	}
 }
+
+#[tokio::test]
+async fn source_comparison_rejects_wrong_eyes_and_timelines() {
+	use spatial_maker::decode::YuvDecoder;
+	use spatial_maker::eyes::EyeSplitter;
+	use spatial_maker::job::{EyeOrder, Fullness, Packing};
+	use std::time::Duration;
+
+	let dir = tempfile::tempdir().unwrap();
+	let source = dir.path().join("stereo.mp4");
+	let stereo = "testsrc2=s=320x240:r=24:d=0.5,split[a][b];[a]drawbox=y=ih*7/8:w=iw:h=ih/8:color=red:t=fill[l];[b]drawbox=y=ih*7/8:w=iw:h=ih/8:color=blue:t=fill[r];[l][r]hstack";
+	ffmpeg(&["-f", "lavfi", "-i", stereo, "-pix_fmt", "yuv420p"], &source);
+	let mut decoder = YuvDecoder::open(&source, Duration::from_secs(10)).await.unwrap();
+	let split = EyeSplitter::new(decoder.format(), 640, 240, Packing::SideBySide, Fullness::Full, EyeOrder::LeftFirst).unwrap();
+	let mut frames = Vec::new();
+	while let Some(frame) = decoder.next_frame().await.unwrap() {
+		frames.push((split.split(&frame.data), frame.time));
+	}
+
+	let options = ["--source", source.to_str().unwrap(), "--packing", "side_by_side", "--eye-order", "left_first", "--projection", "rectilinear"];
+	for (defect, reason) in [
+		("none", Value::Null),
+		("reversed", json!("eye_assignment_mismatch")),
+		("repeated", json!("eye_assignment_unverified")),
+		("unrelated", json!("eye_content_mismatch")),
+		("dropped", json!("unexpected_decoded_frame_count")),
+		("variable", json!("unexpected_video_timeline")),
+		("projection", json!("unexpected_projection")),
+		("fov", json!("unexpected_projection")),
+	] {
+		let file = dir.path().join(format!("{defect}.mov"));
+		let projection = if defect == "projection" { Projection::HalfEquirectangular } else { Projection::Rectilinear };
+		let format = VideoFormat { width: 320, height: 240, pixel_format: PixelFormat::Nv12, projection, color: ColorTags::BT709, bit_rate: None };
+		let mut metadata = SpatialMetadata { horizontal_fov_degrees: None, ..SpatialMetadata::default() };
+		if defect == "fov" {
+			metadata.horizontal_fov_degrees = Some(110.0);
+		}
+		let mut writer = SpatialVideoWriter::new(&file, None, &format, &metadata).unwrap();
+		let flat = vec![0; PixelFormat::Nv12.frame_bytes(320, 240)];
+		for (index, ([left, right], time)) in frames.iter().enumerate() {
+			if defect == "dropped" && index == 3 { continue; }
+			let mut time = *time;
+			if defect == "variable" && index == 3 { time.pts += i64::from(time.timebase_den / 100); }
+			let (left, right) = match defect {
+				"reversed" => (right, left),
+				"repeated" => (left, left),
+				"unrelated" => (left, &flat),
+				_ => (left, right),
+			};
+			writer.append_raw(left, right, time).unwrap();
+		}
+		writer.finish().unwrap();
+		let report = verify(&file, &options);
+		assert_eq!(report["reason"], reason, "{defect}: {report}");
+		if defect == "none" {
+			assert!(report["source_bit_rate"].as_u64().unwrap() > 0);
+		}
+	}
+}
+
+#[test]
+fn source_comparison_rejects_lower_depth_and_missing_tracks() {
+	let dir = tempfile::tempdir().unwrap();
+	let output = spatial_clip(dir.path());
+	for (name, input, format, reason) in [
+		("depth", vec![], "yuv420p10le", "bit_depth_lower"),
+		("audio", vec!["-f", "lavfi", "-i", "sine=d=0.2"], "yuv420p", "audio_missing"),
+	] {
+		let source = dir.path().join(format!("{name}.mp4"));
+		let mut args = vec!["-f", "lavfi", "-i", "testsrc2=s=640x240:r=30:d=0.2"];
+		args.extend(input);
+		args.extend(["-pix_fmt", format]);
+		ffmpeg(&args, &source);
+		let report = verify(&output, &[
+			"--source", source.to_str().unwrap(), "--packing", "side_by_side", "--eye-order", "left_first",
+			"--projection", "half_equirect", "--hfov", "180",
+		]);
+		assert_eq!(report["reason"], reason, "{report}");
+	}
+}
