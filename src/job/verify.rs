@@ -30,7 +30,7 @@ struct Report {
 }
 
 #[derive(Serialize)]
-struct Video {
+pub(super) struct Video {
 	eye_width: Option<u64>,
 	eye_height: Option<u64>,
 	frames: Option<u64>,
@@ -122,11 +122,24 @@ pub(super) fn bit_rate(file: &Path, watch: &Watch, progress: &mut Progress) -> R
 		.ok_or_else(|| Failure::new(Reason::EncodeFailed, "the encoded video has no bit rate"))
 }
 
-pub(super) fn check_encoded(job: &Job, encoded: &Encoded, file: &Path, watch: &Watch) -> Result<String, Failure> {
+pub(super) fn check_encoded(
+	job: &Job,
+	source: &super::preflight::Video,
+	encoded: &Encoded,
+	file: &Path,
+	watch: &Watch,
+) -> Result<String, Failure> {
 	let mut progress = Progress::start(Phase::Verify);
 	let contents = probe(file, watch, &mut progress)?;
 	let mut checks = basic_checks(&contents, Some(job.projection.name()), job.hfov, true);
+	let size = (u64::from(encoded.eye_width), u64::from(encoded.eye_height));
+	checks.extend(metadata_checks(&contents, &source.metadata, size, source.extra.subtitles.len())?);
+	checks.push(frame_count(&contents.video, encoded.frames));
 	if checks.iter().all(|check| check.ok) {
+		let audio = audio::expected_tracks(&job.source, &source.audio, encoded.start, watch, &mut progress)?;
+		checks.extend(check_audio(&contents.audio, &audio));
+	}
+	if job.source_check && checks.iter().all(|check| check.ok) {
 		let source = SourceComparison { path: &job.source, packing: job.packing, fullness: job.fullness, eye_order: job.eye_order };
 		compare_source(file, &contents, source, watch, &mut progress, &mut checks, &mut None)?;
 	}
@@ -134,10 +147,11 @@ pub(super) fn check_encoded(job: &Job, encoded: &Encoded, file: &Path, watch: &W
 		return Err(Failure::new(failed.reason, failed.detail.unwrap_or_default()));
 	}
 	let late_length = encoded.length.filter(|_| contents.video_start.is_some_and(|start| start > 0.0));
+	let probed_duration = contents.video.duration
+		.ok_or_else(|| Failure::new(Reason::InvalidProbeOutput, "the output has no duration"))?;
 	let duration = late_length
 		.map(|seconds| reduced((seconds * f64::from(TIMESCALE)).round() as u64, TIMESCALE.into()))
-		.or(contents.video.duration)
-		.ok_or_else(|| Failure::new(Reason::InvalidProbeOutput, "the output has no duration"))?;
+		.unwrap_or(probed_duration);
 	progress.finish();
 	Ok(duration)
 }
@@ -168,21 +182,8 @@ fn compare_source(
 	let (width, height) = oriented_dimensions(stream, width, height);
 	let expected_size = compare::dimensions(width, height, settings.packing, settings.fullness);
 	let found = &contents.video;
-	let size = found.eye_width.zip(found.eye_height);
-	let depth = source.bit_depth.ok_or_else(|| Failure::new(Reason::InvalidProbeOutput, "unknown source bit depth"))?;
 	let subtitle_count = raw["streams"].as_array().into_iter().flatten().filter(|stream| is_text_subtitle(stream)).count();
-	checks.extend([
-		Check::new(Reason::EyeSizeMismatch, size == Some(expected_size), || {
-			format!("eye {size:?}, expected {expected_size:?}")
-		}),
-		Check::new(Reason::BitDepthLower, found.bit_depth >= Some(depth), || {
-			format!("bit depth {:?}, source {depth}", found.bit_depth)
-		}),
-		check_color(found, &source),
-		Check::new(Reason::SubtitleMissing, contents.subtitles == subtitle_count, || {
-			format!("{} text subtitle tracks, source {subtitle_count}", contents.subtitles)
-		}),
-	]);
+	checks.extend(metadata_checks(contents, &source, expected_size, subtitle_count)?);
 	if checks.iter().any(|check| !check.ok) {
 		return Ok(());
 	}
@@ -213,6 +214,30 @@ fn compare_source(
 		Err(error) => checks.push(Check::failed(error)),
 	}
 	Ok(())
+}
+
+fn metadata_checks(contents: &Contents, source: &Video, expected_size: (u64, u64), subtitle_count: usize) -> Result<[Check; 4], Failure> {
+	let found = &contents.video;
+	let size = found.eye_width.zip(found.eye_height);
+	let depth = source.bit_depth.ok_or_else(|| Failure::new(Reason::InvalidProbeOutput, "unknown source bit depth"))?;
+	Ok([
+		Check::new(Reason::EyeSizeMismatch, size == Some(expected_size), || {
+			format!("eye {size:?}, expected {expected_size:?}")
+		}),
+		Check::new(Reason::BitDepthLower, found.bit_depth >= Some(depth), || {
+			format!("bit depth {:?}, source {depth}", found.bit_depth)
+		}),
+		check_color(found, source),
+		Check::new(Reason::SubtitleMissing, contents.subtitles == subtitle_count, || {
+			format!("{} text subtitle tracks, source {subtitle_count}", contents.subtitles)
+		}),
+	])
+}
+
+fn frame_count(video: &Video, expected: u64) -> Check {
+	Check::new(Reason::UnexpectedDecodedFrameCount, video.frames == Some(expected), || {
+		format!("{:?} frames, expected {expected}", video.frames)
+	})
 }
 
 fn check_color(found: &Video, source: &Video) -> Check {
@@ -367,7 +392,7 @@ fn file_brand(brands: &str) -> String {
 	brands.split(';').next().unwrap_or_default().trim().into()
 }
 
-fn video(probe: &Value, stream: &Value) -> Video {
+pub(super) fn video(probe: &Value, stream: &Value) -> Video {
 	let side_data = |kind: &str| {
 		stream["side_data_list"]
 			.as_array()

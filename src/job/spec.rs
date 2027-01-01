@@ -51,6 +51,7 @@ impl Projection {
 #[derive(Clone)]
 pub struct Job {
 	pub source: PathBuf,
+	pub source_check: bool,
 	pub output: PathBuf,
 	pub work_dir: PathBuf,
 	pub packing: Packing,
@@ -100,7 +101,7 @@ impl Job {
 			"video",
 			"limits",
 		];
-		let job = Object::new("", value, &keys)?;
+		let job = Object::with_optional("", value, &keys, &["source_check"])?;
 		let stereo = job.object("stereo", &["packing", "fullness", "eye_order"])?;
 		let projection = job.object("projection", &["kind", "hfov"])?;
 		let tracks = job.object("tracks", &["audio", "subtitles"])?;
@@ -127,6 +128,7 @@ impl Job {
 		let projections = Projection::ALL.map(|kind| (kind.name(), kind));
 		Ok(Self {
 			source: job.path("source")?,
+			source_check: job.boolean_or_false("source_check")?,
 			output: job.path("output")?,
 			work_dir: job.path("work_dir")?,
 			packing: stereo.choice("packing", &packings)?,
@@ -182,6 +184,10 @@ struct Object {
 
 impl Object {
 	fn new(name: &str, value: Value, keys: &[&str]) -> Result<Self, Failure> {
+		Self::with_optional(name, value, keys, &[])
+	}
+
+	fn with_optional(name: &str, value: Value, keys: &[&str], optional: &[&str]) -> Result<Self, Failure> {
 		let Value::Object(map) = value else {
 			return Err(bad_job(format!("{name}: expected an object")));
 		};
@@ -190,13 +196,21 @@ impl Object {
 		} else {
 			format!("{name}.")
 		};
-		if let Some(key) = map.keys().find(|key| !keys.contains(&key.as_str())) {
+		if let Some(key) = map.keys().find(|key| !keys.contains(&key.as_str()) && !optional.contains(&key.as_str())) {
 			return Err(bad_job(format!("{prefix}{key}: unknown field")));
 		}
 		if let Some(key) = keys.iter().find(|key| !map.contains_key(**key)) {
 			return Err(bad_job(format!("{prefix}{key}: missing")));
 		}
 		Ok(Self { prefix, map })
+	}
+
+	fn boolean_or_false(&self, key: &str) -> Result<bool, Failure> {
+		match self.map.get(key) {
+			None => Ok(false),
+			Some(Value::Bool(value)) => Ok(*value),
+			Some(_) => Err(self.invalid(key, "a boolean")),
+		}
 	}
 
 	fn get(&self, key: &str) -> &Value {
