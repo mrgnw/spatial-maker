@@ -70,7 +70,7 @@ fn attempt(job_path: &Path, watch: &mut Watch, phase: &mut Phase) -> Result<Even
 	}
 
 	*phase = Phase::Verify;
-	let duration = verify::check_encoded(&job, &encoded, scratch.video(), watch)?;
+	let duration = verify::check_encoded(&job, &source, &encoded, scratch.video(), watch)?;
 	watch.check_cancelled()?;
 	scratch.publish(&job.output)?;
 	Ok(Event::Success {

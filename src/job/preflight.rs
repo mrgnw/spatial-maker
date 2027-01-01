@@ -34,6 +34,7 @@ pub struct Video {
 	stream: u64,
 	pub duration: f64,
 	pub color: ColorTags,
+	pub metadata: super::verify::Video,
 	pub audio: Vec<AudioSource>,
 	pub extra: ExtraTracks,
 }
@@ -196,6 +197,7 @@ fn probe(job: &Job, watch: &Watch, progress: &mut Progress) -> Result<Video, Fai
 		stream: index,
 		duration,
 		color,
+		metadata: super::verify::video(&probe, stream),
 		audio: audio::sources(&probe),
 		extra: ExtraTracks::from_probe(&probe),
 	})

@@ -225,6 +225,12 @@ fn rejects_bad_fields() {
 		assert_fails(&sandbox.run(&job), reason, detail);
 	}
 
+	for invalid in [json!(null), json!(0), json!("true")] {
+		let mut job = good.clone();
+		job["source_check"] = invalid;
+		assert_fails(&sandbox.run(&job), "bad_job", "source_check: expected a boolean");
+	}
+
 	let mut job = good.clone();
 	job["video"] = json!({"bit_rate": 10, "max_bit_rate": 9});
 	assert_fails(&sandbox.run(&job), "bad_job", "video.max_bit_rate");
@@ -448,12 +454,54 @@ fn names_in(dir: &Path) -> Vec<String> {
 fn comparison_failure_prevents_publication() {
 	let sandbox = Sandbox::new();
 	let source = sandbox.clip("repeated.mp4", "testsrc2=s=320x180:r=24:d=1,split[a][b];[a][b]hstack", &["-pix_fmt", "yuv420p"]);
-	let result = sandbox.run(&sandbox.job(&source));
+	let mut job = sandbox.job(&source);
+	job["source_check"] = json!(true);
+	let result = sandbox.run(&job);
 	assert_fails_in("verify", &result, "eye_assignment_unverified", "sampled eyes");
 	assert!(names_in(&sandbox.work_dir).is_empty());
 }
 
 #[test]
+fn swapped_eyes_are_rejected_when_comparison_is_requested() {
+	let sandbox = Sandbox::new();
+	let source = sandbox.stereo_clip();
+	let path = sandbox.fake_decoder(r#"
+		count=$#; previous=
+		while [ "$count" -gt 0 ]; do
+			argument=$1; shift; count=$((count-1))
+			if [ "$previous" = -vf ]; then argument="$argument,scroll=hpos=0.5"; fi
+			set -- "$@" "$argument"; previous=$argument
+		done
+	"#);
+	let mut job = sandbox.job(&source);
+	let run = |job: &Value| {
+		let output = sandbox.command(&job.to_string()).env("PATH", &path).test_output().unwrap();
+		result_of(&output)
+	};
+	let file = sandbox.work_dir.join("spatial.mov");
+	for explicit in [false, true] {
+		if explicit {
+			job["source_check"] = json!(false);
+		}
+		let result = run(&job);
+		assert_eq!(result["ok"], true, "{result}");
+		let verified = Command::new(BINARY).arg("verify").arg(&file).arg("--source").arg(&source)
+			.args(["--json", "--packing", "side_by_side", "--eye-order", "left_first", "--projection", "rectilinear"])
+			.test_output().unwrap();
+		assert_eq!(verified.status.code(), Some(1));
+		let report: Value = serde_json::from_slice(&verified.stdout).unwrap();
+		assert_eq!(report["reason"], "eye_assignment_mismatch", "{report}");
+		fs::remove_file(&file).unwrap();
+	}
+	job["source_check"] = json!(true);
+	assert_fails_in("verify", &run(&job), "eye_assignment_mismatch", "swapped");
+	assert!(!file.exists());
+	let result = sandbox.run(&job);
+	assert_eq!(result["ok"], true, "{result}");
+}
+
+#[test]
+
 fn a_stereo_clip_becomes_a_verified_spatial_video() {
 	let sandbox = Sandbox::new();
 	fs::write(sandbox.work_dir.join("client.json"), "{}").unwrap();
